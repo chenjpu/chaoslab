@@ -167,25 +167,35 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 本决策不改变两个仓库的代码、门禁或历史证据，只明确后续测试任务归属，避免重复建设。
 
-## ADR-CL-017 `credit-stall` 定向场景
+## ADR-CL-017 `credit-stall` 与 `slow-consumer` 定向场景
 
 **状态**：已采纳
 
-#10 需要短时稳定命中 credit 丢弃/延迟。新增 scenario `credit-stall`（level 同名），默认 `duration=8s`、`workers=4`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/credit_stall.go`，共享的 `executeFlowScenario`/`withDedicatedClient` 位于 `flow_common.go`，复用初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle；`run`/`list` 帮助同步更新。
+#10 需要短时稳定命中 credit 丢弃/延迟与慢消费者单流/池级 `DataLoss`，并区分两者的爆炸半径。新增 scenario `credit-stall` 与 `slow-consumer`（level 同名），默认 `duration=8s`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/flow_scenarios.go`，复用 `executeFlowScenario` 的初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle；`run`/`list` 帮助同步更新。
 
 `credit-stall`（4 workers）：
 - 帧级规则：`client -> server` 的 `credit` 帧对 `/svc01/Count`、`/svc02/Count`、`/svc01/Echo` 丢弃；对 `/svc03/Count` 延迟 100ms。
 - 4 个变体轮转：`credit-drop-timeout`（server-stream 100 条、默认窗口 16，收到 16 条后超时，期望 `deadline_exceeded`）；`credit-ping-progress`（独立客户端 `WithKeepalive(80ms, 2s)`，独立 credit 帧被丢弃后由 ping 携带累计 consumed 恢复，32 条完成）；`credit-delay-progress`（100ms 延迟后 credit 到达，32 条完成）；`bidi-credit-drop`（独立客户端 `WithWindow(16)`，先批量发送 32 条请求再接收响应，响应侧 credit 以独立帧发出并被丢弃，服务端 16 条后阻塞，期望 `deadline_exceeded`）。批量发送避免 credit 随下一条请求 `msg` 帧 piggyback，确保规则命中的是独立 credit 帧。
 - 观测：`calls.jsonl` 记录各变体 `received_messages`/`outcome`/`error_code`；`credit-ping-progress` 在独立 credit 被丢弃下仍完成，只能经 ping 携带累计 credit 路径；`credit-delay-progress` 耗时体现 100ms 延迟；oracle 对成功调用校验完整消息数/摘要/metadata。
 
+`slow-consumer`（2 workers）：
+- 调度放大：`executeSlowConsumer` 在场景期间设置 `runtime.GOMAXPROCS(1)` 并在返回时恢复，写入 `setup/scheduler` 事件。这是对 GC 暂停/繁忙进程下调度窗口的确定性化：单 P 下 NATS 读协程可一次把共享池 channel（256 槽）填满，demux 也可一次把单流队列（1+8 槽）填满，从而稳定命中两条 `DataLoss` 路径。
+- 帧级规则：`server -> client` 的 `ready` 对 `/svc04/Count`、`/svc05/Count` 延迟 100ms，让两 worker 的定向调用在短时内对齐并给 sibling 建立时间。
+- 两个变体均用独立 NATS 连接/Transport：`WithWindow(0)`、`WithStreamMaxBytes(64 MiB)`、`WithReadBuffer(1)`（单流队列 `readBuffer+controlSlack=9` 槽，共享响应池最小 256 槽）。
+  - `stream-queue-overflow`：`/svc04/Count` 发送 200 条消息（小于池容量 256，因此池不可能溢出），单流队列溢出 → `data_loss` + `response queue overflowed: ...`；同时在同一 Transport 上用独立 `connect.NewClientContext` 并发调用 `/svc01/Count` 4 条作为控制流，必须成功（`events.jsonl` 的 `flow-check` 记录 `control=ok`）。
+  - `pool-drop-isolation`：`/svc05/Count` 发送 3000 条消息（大于池容量 256），共享池 channel 溢出触发 `runPool` 的 `abortStreams` → `data_loss` + `response inbox pool dropped N messages`。调用前先在同一 Transport 建立 idle sibling bidi 流（`/svc05/Echo`，发 1 条收 1 条后阻塞在 `Receive`），它必须在池丢弃时被同一错误中止；静默 250ms 让残余帧排空后，同一 Transport 上新的 `/svc01/Count` 4 条调用必须成功（池不关闭、新调用可继续）；worker 随后在主客户端的控制调用验证其他 Transport 不受影响。`flow-check` 事件记录 sibling/recovery 校验结果。
+- 区分产物：单流溢出为 `response queue overflowed`（仅目标流失败、并发控制流成功）；池丢弃为 `response inbox pool dropped N messages`（同 Transport 的 sibling 一并失败、新调用可恢复、其他 Transport 不受影响）；`events.jsonl` 另记录独立客户端 `nats.ErrorHandler` 上报的 `load/nats-error`（NATS `slow consumer, messages dropped`）。未把这项内部校验写入 `ProtocolNote`，避免被现有 oracle 当作协议违规。
+- `model.CallRecord` 增加 `ExpectedErrorContains`（`json:"expected_error_contains,omitempty"`），oracle 在期望错误码匹配后校验 `ErrorMessage` 包含该子串（新增 `error-message-mismatch`，strict/lenient 同报）。
+
 **证据**（Go 1.27.5，Windows；`bin/nats-server.exe` v2.15.4）：
-- `gofmt -l .` 无输出；`go vet ./...`、`go test -count=1 ./...` 通过。
+- `gofmt -l .` 无输出；`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过。
 - `credit-stall --seed 1`（默认 8s/4 workers/5 services）：78 calls，4 变体 20/19/19/20，strict/lenient PASS；`--seed 2`：78 calls PASS。
-- `go run -race ./cmd/chaos run --scenario credit-stall --seed 1 --duration 6s --workers 4 --services 5`：58 calls PASS。
+- `slow-consumer --seed 1`（默认 8s/2 workers/5 services）：101 calls，stream-queue-overflow 33 次均 `response queue overflowed`、pool-drop-isolation 34 次均 `response inbox pool dropped`、control 34 次均成功，strict/lenient PASS；`--seed 2`：101 calls PASS。
+- `go run -race ./cmd/chaos run --scenario credit-stall --seed 1 --duration 6s --workers 4 --services 5`：58 calls PASS；`go run -race ... slow-consumer --seed 1 --duration 6s --workers 2 --services 5`：68 calls PASS，无 data race。
 
 ## 已知限制
 
-- 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
+- 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
