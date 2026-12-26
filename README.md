@@ -142,6 +142,16 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 
 - [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
 
+## 与 trustlab 的分工
+
+`trustlab` 与 `chaoslab` 都会接触到集群、终止和协议边界，但职责不同：
+
+- **`trustlab`**：发布证据与门禁框架。固定 claim → gate → mutation → 源码/脚本/日志锚点与可复现 manifest；默认规格覆盖单元/集成 `-race`、协议/安全/状态不变量等，nightly 已包含 3 节点集群（含 `max_subscriptions=64`、5000 跨节点调用与 512 在飞）、repeat、`fuzz`、构建 `repro` 与 `netem`（100ms 延迟、1% 丢包）。`trustlab repro` 指构建可复现，不是 bug 复现。
+- **`chaoslab`**：运行期混沌发现工具。用真实 NATS 进程、代理/客户端故障、随机负载、帧级注入与双 oracle 找未知问题，产出 finding、调用账本、metrics、资源快照；`artifacts/` 不作为 release 证据，`repro/<finding>/` 是 bug 最小复现。
+- **回流关系**：chaoslab 找到的问题应沉淀为 `connectnats-go` 确定性测试，并按需要补入 `trustlab` gate/mutation；trustlab 作为发布门禁和最终证据来源。
+- **避免重复**：trustlab nightly 已覆盖的基线 3 节点集群/固定 netem 不要求在 chaoslab 重写；chaoslab 的集群/网络任务聚焦 trustlab 未覆盖的运行中故障注入（route 分区、断链、复合故障、帧级故障、长时 soak、真实跨主机 WAN/leaf/gateway），可复用 `trustlab/scripts/cluster-gate.sh` / `netem-inner.sh` 的拓扑与配置。
+- **定向场景与单测**：`opening-cancel` / `late-frame` 等场景用于高密度随机/协议异常运行时验证，不替代 `connectnats-go` 的确定性单测与 trustlab 变异验证。
+
 ## 确定性
 
 seed 固定以下内容：服务/方法/micro 身份拓扑、worker 分配与负载分布、payload 字节、代理抖动序列、故障顺序与相对时间槽。运行时的 goroutine 调度、网络到达顺序和真实耗时不是逐字节确定的；判断 finding 时请结合 `--seed` 与账本中的实际时间戳/故障窗口。

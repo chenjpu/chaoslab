@@ -153,6 +153,20 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `late-frame --seed 1 --duration 10s --workers 5`（默认）：100 calls，strict/lenient PASS；
 - `go run -race late-frame --seed 2 --duration 5s --workers 3 --services 5`：51 calls，strict/lenient PASS，无 data race。
 
+## ADR-CL-016 与 trustlab 的职责边界
+
+**状态**：已采纳
+
+`trustlab` 与 `chaoslab` 在集群、终止、协议边界上存在场景重叠，但定位不同：trustlab 是可复现验证/证据框架（claim → gate → mutation → 源码/脚本/日志锚点 → manifest/score），默认规格连接 `connectnats-go` 的确定性测试，nightly 已覆盖 3 节点集群（`max_subscriptions=64`、5000 跨节点调用、512 在飞）、repeat、fuzz、构建 repro 与 netem（100ms/1% 丢包）。chaoslab 是运行期混沌发现工具：真实 NATS 进程、代理/客户端故障、随机负载、帧级注入、双 oracle 与 finding 产物。
+
+边界决策：
+1. **trustlab 继续作为发布门禁与最终证据来源**；chaoslab 的 `artifacts/` 只用于发现、复现与回归，不替代 trustlab manifest/锚点。
+2. **chaoslab 发现的问题回流**：沉淀为 `connectnats-go` 确定性单测/集成测试，并按需加入 trustlab gate/mutation；定向 chaos 场景用于高密度运行时覆盖，不替代确定性与变异验证。
+3. **集群/网络任务避免重写基线**：trustlab nightly 已覆盖的固定 3 节点集群/ netem 由 trustlab 负责；chaoslab #15/#24 聚焦运行中故障注入（route 分区/断链、复合故障、帧级故障、长时 soak、真实跨主机 WAN/leaf/gateway），可复用 trustlab 的 `cluster-gate.sh`/`netem-inner.sh` 配置，不重复造基础拓扑。
+4. **命名区分**：trustlab `repro` gate 是构建可复现性（不同路径两次构建 hash 一致）；chaoslab `repro/<finding>/` 是 bug 最小复现。
+
+本决策不改变两个仓库的代码、门禁或历史证据，只明确后续测试任务归属，避免重复建设。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
