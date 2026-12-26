@@ -1,6 +1,6 @@
 # F-001：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 §10.5 宽限期
 
-- **状态**：待确认（尚未修改 `connectnats-go`）
+- **状态**：已修复（`connectnats-go` commit `9bf54d3`，ADR-096）；回归与重跑结果见 §6
 - **发现方式**：`chaoslab` 第二批故障 `client-cancel` 实跑（`artifacts/dev-linger-cancelonly`）触发 `streams-not-drained` 与窗口外 `resource_exhausted`；随后用最小复现定位并确认
 - **被测版本**：`github.com/chenjpu/connectnats` commit `d93f2607f84bdcced4c612b502ff9a2a584e3d7d`
 - **规范依据**：`connectnats-go/docs/protocol.md` §10.5（L573–L583）、§12.1（L633）、§12.4（L676）
@@ -124,3 +124,18 @@ FAIL
 2. 核对 `abort`/`abortPanic` 等“已终态”分支，避免它们绕过同一宽限期。
 3. 回补回归测试到 `connectnats-go`：覆盖阻塞 `Receive` 被 ctx 取消 / `Close` / 提前 `end` 等场景，断言宽限期内 `ready` 仍被处理并发出 `cancel`、服务端流结束；同时保留既有并发槽与 `Close` 路径测试。
 4. 重跑 `chaoslab`：`repro/openingcancel`、`dev-linger-cancelonly`、`dev-linger-heavy1`，再跑 smoke/light/heavy 多 seed 与 `-race`，确认 `streams-not-drained` 与级联 `resource_exhausted` 消失。
+
+---
+
+## 6. 修复与验证（2026-12-26）
+
+- **修复提交**：`connectnats-go` `9bf54d3`（`fix: keep opening grace when Receive sees terminal`，`main`，ADR-096）。
+  - `receiveOne` 的终态分支在 `opened && !ready && !peerEnded` 时委托 `stopInOpening` 保留 §10.5 宽限期路由，并立即释放并发槽；`Receive` 仍立即返回本地终止错误。
+  - `abort` / `abortPanic` 保持立即清理（传输关闭、池/队列失败、协议违规、keepalive 到期、codec panic），不等待宽限期。
+  - 新增 `opening_grace_test.go` 覆盖延迟 `ready`、`Close` 与 ctx 取消、单槽复用、宽限期到期与 `Transport.Close` 立即清理；同步 ADR-096 与设计/生命周期/不变量/变更日志。
+- **最小复现**：`CHAOSLAB_REPRO=1 go test ./repro/openingcancel -v -count=1` 与 `-race` 均通过，`receive-blocked` 与 `close-control` 都 PASS。
+- **实跑重跑**（本地 Go 1.27.5、NATS v2.15.4、进程内 NATS）：
+  - `heavy --seed 1 --duration 16s --workers 24 --services 5 --call-timeout 30s --settle 3s --faults client-cancel`：strict PASS(0) / lenient PASS(0)，84,673 调用（修复前 `dev-linger-cancelonly` strict 40,894 / lenient 5,317 违规）。
+  - `heavy --seed 1 --duration 25s --workers 24 --services 5 --call-timeout 30s --settle 3s --faults nats-kill,client-restart,client-cancel,client-shutdown`：strict PASS(0) / lenient PASS(0)，51,953 调用（修复前 `dev-linger-heavy1` lenient 21 项 `streams-not-drained`）。
+  - 扩展回归：`smoke --seed 1`（23,261 调用）、`smoke --seed 2`（37,145 调用）与 `light --seed 1`（97,618 调用）默认故障 strict/lenient 均 PASS；`light` 仅记录 Windows `nats-stop` 回退 Kill 的预期 warning。
+- **结论**：F-001 的 `streams-not-drained` 与级联 `resource_exhausted` 在该修复后的重跑中消失，未发现新的独立问题。

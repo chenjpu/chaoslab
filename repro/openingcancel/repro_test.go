@@ -17,8 +17,8 @@
 // immediately when Receive is blocked, dropping the in-flight ready frame and
 // leaving the server stream alive until its keepalive timeout.
 //
-// The test is opt-in so `go test ./...` stays green while the finding awaits
-// confirmation. Run it with CHAOSLAB_REPRO=1.
+// The test is opt-in so `go test ./...` stays independent of the repro. It
+// also serves as a post-fix regression check; run it with CHAOSLAB_REPRO=1.
 package openingcancel
 
 import (
