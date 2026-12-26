@@ -49,7 +49,8 @@ Run flags:
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
-  proxy-delay, proxy-bandwidth, proxy-cut, proxy-flap,
+  proxy-delay, proxy-delay-c2s, proxy-delay-s2c,
+  proxy-bandwidth, proxy-cut, proxy-flap,
   nats-kill, nats-stop, max-payload, service-shutdown,
   client-cancel, client-restart, client-shutdown
 
@@ -84,7 +85,9 @@ func list() {
 	fmt.Println("  burst   reserved (not implemented in this slice)")
 	fmt.Println()
 	fmt.Println("Faults:")
-	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter")
+	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
+	fmt.Println("  proxy-delay-c2s   75ms client->server delay plus jitter; server->client stays fast")
+	fmt.Println("  proxy-delay-s2c   75ms server->client delay plus jitter; client->server stays fast")
 	fmt.Println("  proxy-bandwidth   cap each proxied direction at 64 KiB/s")
 	fmt.Println("  proxy-cut         close and reject proxy connections, then restore")
 	fmt.Println("  proxy-flap        repeated cut/restore cycles on the proxy link")

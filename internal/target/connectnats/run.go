@@ -35,6 +35,8 @@ import (
 
 const (
 	faultProxyDelay      = "proxy-delay"
+	faultProxyDelayC2S   = "proxy-delay-c2s"
+	faultProxyDelayS2C   = "proxy-delay-s2c"
 	faultProxyCut        = "proxy-cut"
 	faultProxyBandwidth  = "proxy-bandwidth"
 	faultProxyFlap       = "proxy-flap"
@@ -493,7 +495,8 @@ func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration
 
 func (r *Runner) faultTarget(kind string) string {
 	switch kind {
-	case faultProxyDelay, faultProxyCut, faultProxyBandwidth, faultProxyFlap:
+	case faultProxyDelay, faultProxyDelayC2S, faultProxyDelayS2C,
+		faultProxyCut, faultProxyBandwidth, faultProxyFlap:
 		return "proxy:nats-link"
 	case faultNatsKill, faultNatsStop, faultMaxPayload:
 		return "nats-server"
@@ -509,10 +512,11 @@ func (r *Runner) faultTarget(kind string) string {
 func (r *Runner) applyFault(ctx context.Context, kind string, active time.Duration, seq int64) error {
 	switch kind {
 	case faultProxyDelay:
-		r.proxy.SetLatency(75 * time.Millisecond)
-		r.proxy.SetJitter(50 * time.Millisecond)
-		defer r.proxy.ResetLink()
-		return sleepCtx(ctx, active)
+		return r.delayProxy(ctx, active, proxyDelay, proxyDelay)
+	case faultProxyDelayC2S:
+		return r.delayProxy(ctx, active, proxyDelay, 0)
+	case faultProxyDelayS2C:
+		return r.delayProxy(ctx, active, 0, proxyDelay)
 	case faultProxyCut:
 		r.proxy.Cut()
 		defer r.proxy.Restore()
@@ -542,6 +546,15 @@ func (r *Runner) applyFault(ctx context.Context, kind string, active time.Durati
 	default:
 		return fmt.Errorf("unknown fault %q", kind)
 	}
+}
+
+// delayProxy applies the base latency and seeded jitter for the active window,
+// then clears the link. A zero direction stays undelayed.
+func (r *Runner) delayProxy(ctx context.Context, active, clientToServer, serverToClient time.Duration) error {
+	r.proxy.SetDirectionalLatency(clientToServer, serverToClient)
+	r.proxy.SetJitter(proxyJitter)
+	defer r.proxy.ResetLink()
+	return sleepCtx(ctx, active)
 }
 
 // flapProxy cycles the link between cut and restored while the fault window is

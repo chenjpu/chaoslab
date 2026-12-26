@@ -108,6 +108,36 @@ func TestUnexpectedErrorOutsideFaultsFailsBoth(t *testing.T) {
 	}
 }
 
+func TestDirectionalDelayFaultCodesMatchProxyDelay(t *testing.T) {
+	t0 := baseTime()
+	for _, kind := range []string{"proxy-delay-c2s", "proxy-delay-s2c"} {
+		faults := []model.FaultWindow{{
+			ID:        "f1",
+			Kind:      kind,
+			StartedAt: t0.Add(-time.Second),
+			EndedAt:   t0.Add(time.Minute),
+		}}
+		report := Evaluate(Input{
+			Calls:    []model.CallRecord{failingCall(t0, "deadline_exceeded")},
+			Faults:   faults,
+			Baseline: model.ResourceSnapshot{Goroutines: 5},
+			Final:    model.ResourceSnapshot{Goroutines: 5},
+		})
+		if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+			t.Fatalf("%s: deadline_exceeded should be allowed, got strict=%v lenient=%v", kind, report.Strict, report.Lenient)
+		}
+		report = Evaluate(Input{
+			Calls:    []model.CallRecord{failingCall(t0, "resource_exhausted")},
+			Faults:   faults,
+			Baseline: model.ResourceSnapshot{Goroutines: 5},
+			Final:    model.ResourceSnapshot{Goroutines: 5},
+		})
+		if countRule(report.Strict, "error-code-not-allowed") != 1 {
+			t.Fatalf("%s: strict should reject resource_exhausted: %v", kind, report.Strict)
+		}
+	}
+}
+
 func TestStrictAndLenientErrorSetsDiffer(t *testing.T) {
 	t0 := baseTime()
 	faults := []model.FaultWindow{{

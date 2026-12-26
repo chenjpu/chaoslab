@@ -71,6 +71,23 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestResolveConfigAcceptsEveryCatalogueFault(t *testing.T) {
+	for _, kind := range model.FaultSetAll {
+		cfg, err := ResolveConfig(model.Config{
+			Scenario: "smoke",
+			Seed:     1,
+			FaultSet: []string{kind},
+		})
+		if err != nil {
+			t.Errorf("catalogue fault %q rejected: %v", kind, err)
+			continue
+		}
+		if len(cfg.FaultSet) != 1 || cfg.FaultSet[0] != kind {
+			t.Errorf("catalogue fault %q resolved to %v", kind, cfg.FaultSet)
+		}
+	}
+}
+
 func TestTopologyDeterministicAndCoversShapes(t *testing.T) {
 	a := GenerateTopology(42, 0)
 	b := GenerateTopology(42, 0)

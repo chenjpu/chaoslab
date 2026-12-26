@@ -52,6 +52,8 @@ const (
 	baselineMaxPayload = 8 << 20
 	degradedMaxPayload = 64 << 10
 	bandwidthCap       = 64 << 10
+	proxyDelay         = 75 * time.Millisecond
+	proxyJitter        = 50 * time.Millisecond
 
 	quiescentHold = 150 * time.Millisecond
 )

@@ -40,7 +40,8 @@ type Proxy struct {
 	wg       sync.WaitGroup
 
 	mu        sync.Mutex
-	delay     time.Duration
+	delayC2S  time.Duration // client -> upstream server
+	delayS2C  time.Duration // upstream server -> client
 	jitter    time.Duration
 	rate      int64 // bytes per second per direction; zero is unlimited
 	cut       bool
@@ -54,6 +55,16 @@ type Proxy struct {
 	active    int64
 	dialFails int64
 }
+
+// Direction identifies one half of a proxied TCP connection.
+type Direction uint8
+
+const (
+	// ClientToServer is traffic from the proxied client to the NATS server.
+	ClientToServer Direction = iota
+	// ServerToClient is traffic from the NATS server back to the proxied client.
+	ServerToClient
+)
 
 // NewProxy starts a proxy in front of targetURL and returns once it accepts.
 func NewProxy(name, targetURL string, seed uint64) (*Proxy, error) {
@@ -89,15 +100,25 @@ func (p *Proxy) URL() string {
 	return "nats://" + p.listener.Addr().String()
 }
 
-// SetLatency sets the base one-way delay applied to each forwarded chunk.
+// SetLatency sets the base one-way delay applied to each forwarded chunk in
+// both directions.
 func (p *Proxy) SetLatency(delay time.Duration) {
+	p.SetDirectionalLatency(delay, delay)
+}
+
+// SetDirectionalLatency sets the base one-way delay for client->server and
+// server->client chunks independently. A zero value leaves that direction
+// undelayed; jitter is only added to a direction with a non-zero base delay.
+func (p *Proxy) SetDirectionalLatency(clientToServer, serverToClient time.Duration) {
 	p.mu.Lock()
-	p.delay = delay
+	p.delayC2S = clientToServer
+	p.delayS2C = serverToClient
 	p.mu.Unlock()
 }
 
 // SetJitter sets extra per-chunk delay in [0, jitter]. The proxy's seeded RNG
-// chooses the value so one seed produces the same delay pattern.
+// chooses the value so one seed produces the same delay pattern. Jitter only
+// applies to a direction whose base latency is non-zero.
 func (p *Proxy) SetJitter(jitter time.Duration) {
 	p.mu.Lock()
 	p.jitter = jitter
@@ -112,10 +133,11 @@ func (p *Proxy) SetRateLimit(bytesPerSecond int64) {
 	p.mu.Unlock()
 }
 
-// ResetLink clears latency, jitter, and the bandwidth cap.
+// ResetLink clears both directional latencies, jitter, and the bandwidth cap.
 func (p *Proxy) ResetLink() {
 	p.mu.Lock()
-	p.delay = 0
+	p.delayC2S = 0
+	p.delayS2C = 0
 	p.jitter = 0
 	p.rate = 0
 	p.mu.Unlock()
@@ -240,12 +262,12 @@ func (p *Proxy) handle(client net.Conn) {
 	}()
 	done := make(chan struct{})
 	go func() {
-		p.pipe(upstream, client)
+		p.pipe(upstream, client, ClientToServer)
 		_ = client.Close()
 		_ = upstream.Close()
 		close(done)
 	}()
-	p.pipe(client, upstream)
+	p.pipe(client, upstream, ServerToClient)
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
@@ -272,15 +294,18 @@ func (p *Proxy) wait(extra time.Duration) bool {
 	}
 }
 
-func (p *Proxy) pipe(dst, src net.Conn) {
+func (p *Proxy) pipe(dst, src net.Conn, direction Direction) {
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
 			p.mu.Lock()
-			delay, jitter, rate := p.delay, p.jitter, p.rate
+			delay, jitter, rate := p.delayC2S, p.jitter, p.rate
+			if direction == ServerToClient {
+				delay = p.delayS2C
+			}
 			var extra time.Duration
-			if jitter > 0 {
+			if delay > 0 && jitter > 0 {
 				extra = time.Duration(p.rand.Uint64() % uint64(jitter))
 			}
 			p.mu.Unlock()
