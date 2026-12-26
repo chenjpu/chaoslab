@@ -171,7 +171,7 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **状态**：已采纳
 
-#10 需要短时稳定命中 credit 丢弃/延迟与慢消费者单流/池级 `DataLoss`，并区分两者的爆炸半径。新增 scenario `credit-stall` 与 `slow-consumer`（level 同名），默认 `duration=8s`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/flow_scenarios.go`，复用 `executeFlowScenario` 的初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle；`run`/`list` 帮助同步更新。
+#10 需要短时稳定命中 credit 丢弃/延迟与慢消费者单流/池级 `DataLoss`，并区分两者的爆炸半径。新增 scenario `credit-stall` 与 `slow-consumer`（level 同名），默认 `duration=8s`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/credit_stall.go` 与 `slow_consumer.go`，共享的 `executeFlowScenario`/`withDedicatedClient` 位于 `flow_common.go`；复用初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle；`run`/`list` 帮助同步更新。
 
 `credit-stall`（4 workers）：
 - 帧级规则：`client -> server` 的 `credit` 帧对 `/svc01/Count`、`/svc02/Count`、`/svc01/Echo` 丢弃；对 `/svc03/Count` 延迟 100ms。
