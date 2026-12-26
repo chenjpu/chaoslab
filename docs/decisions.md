@@ -238,6 +238,25 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - 新增/扩展单测：`internal/oracle/oracle_test.go` 的 `TestPerStreamDrainViolationIdentifiesStream`（逐流定位、普通/连接窗口边界）、`TestStreamPairingHandlerAndCancelFixtures`（配对、handler、cancel 发布/消费与 deadline 允许码）、`internal/target/connectnats/metrics_test.go` 的 `TestMetricsRecorderPerStreamLifecycle` 与 `TestHandlerTrackerReportsActiveHandlers`、`profiles_test.go` 的 drain 默认值与过短窗口拒绝。`go test -count=1 ./...`、`go vet ./...` 通过。
 - 定向场景短跑（`--seed 1 --duration 5s --services 5`）：`opening-cancel`（4 workers）strict/lenient PASS；`late-frame`（3 workers）PASS；`cancel-loss`（2 workers）PASS；`restart-opening`（2 workers）PASS。首次 `opening-cancel` 实跑发现 deadline 变体的服务端终态合法为 `deadline_exceeded`，已把该码纳入 `cancel-not-consumed` 的 deadline 允许集合后复跑通过。
 
+## ADR-CL-020 `callback-panic` 用户 hook panic 与可观测性边界场景（#19）
+
+**状态**：已采纳
+
+#19 需要覆盖 Codec/Compressor、Metrics 回调、logger handler、client interceptor 与 handler 的用户 hook panic，验证 panic 不逃逸到进程层、错误口径固定、资源与指标配对归零，并明确可恢复与契约内重抛边界。新增 scenario `callback-panic`（level 同名），默认 `duration=10s`、`workers=2`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/callback_panic.go`，复用 `executeFlowScenario` 的初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle，并接入 `run`/`list` 帮助。
+
+设计：
+- **隔离挂载**：每次调用为 variant 建立独立的 NATS 服务端/客户端连接、`Mount` 与 `Transport`，服务子树含调用 ID（`callbackpanic.wNNcNNNNN/vNN`），避免并发调用共享 queue group 或 wildcard 把请求投到只注册了其他 variant 方法的挂载点。`callPlan` 增加 `MethodOverride`/`ServiceOverride`，使 ledger 记录真实 procedure 与 service。
+- **24 个 variant**：4 类 RPC 形状的 server handler panic + server interceptor panic；server/client codec `MarshalWrite`/`UnmarshalRead` panic；server/client compressor `Compress`/`Decompress` panic（`WithCompressors` 包装 `gzip`，必要时 `WithCompressMinBytes(0)` 与 `WithSendCompression("gzip")` 迫使路径命中）；server/client Metrics 的 `StreamStarted`/`StreamReady`/`StreamEnded`/`CreditBlocked` 回调 panic；server/client logger handler panic（服务端由 handler panic 触发 `logPanic`，客户端由 `StreamEnded` 回调 panic 触发 `logCallbackPanic`）。
+- **可恢复 vs 契约内重抛**：服务端 handler/codec/compressor/interceptor panic 经 `callServer` 恢复为固定 `Internal` + `panic in server`，客户端错误不得包含 `SECRET-PANIC-VALUE-<variant>` 哨兵；运行期 Metrics 回调与 `slog.Handler` panic 在库回调边界被隔离，调用继续成功；客户端 codec/compressor panic、客户端构造期 `StreamStarted` panic 与 client interceptor panic 按既有契约在清理后原样重抛给调用方，场景在调用边界 recover 并断言 panic 值精确等于哨兵，然后用合成的 `Internal` + `expected client hook panic` 记账以让 oracle 验证错误码/消息。客户端 panic 后关闭 panic 开关，在同一 `Transport` 上再做一次后续调用，验证路由、并发名额与指标已经释放且传输仍可用。
+- **配对与归零**：每个 variant 用 `connectnats.NewStreamTracker` 包装服务端/客户端 Metrics（基础回调仍写入 `r.metrics` 的 `server:callback`/`client:callback` side），调用后等待双方 `Live==0` 且 `Started==Ended`；服务端 handler 继续被 `observeHandler` 追踪，由 `handler-not-exited` 断言退出；Metrics 回调 panic variant 还要求被注入回调至少命中一次（`CreditBlocked` 用客户端窗口 1 + 服务端慢启动读 handler 或服务端窗口 1 的流式发送稳定触发）。`events.jsonl` 新增 `load/callback-check` 事件记录 variant、错误、回调次数与 tracker 计数。
+- **日志边界说明**：服务端 handler panic 的 panic 值与栈按既有设计写入本地 logger（有长度上限、不发送给对端）；peer 可见错误只含固定 `panic in server`；回调 panic 日志记录回调名/panic 值/栈并由 `logWarn`/`logError` 隔离 logger handler 自身 panic。场景用哨兵断言 peer 错误和合成错误均不泄漏；不改变线协议、Go API 或选项默认值。
+
+**证据**（Go 1.27.5，Windows；`bin/nats-server.exe` v2.15.4）：
+- 新增 `callback-panic` 默认 profile/拒绝测试（`profiles_test.go`）；`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过。
+- `callback-panic --seed 1`（默认 10s/2 workers/5 services）：354 calls，24 个 variant 均命中（每个约 6–8 次），strict/lenient PASS；`--seed 2`：354 calls PASS；最终 metrics `Live=0`，`handlers` started=exited、active=0。
+- 短跑 `--seed 1 --duration 5s --workers 2 --services 5`：180 calls 全部 24 variant 命中，strict/lenient PASS；`go run -race` 同参数 170 calls PASS，无 data race。
+- 开发期首轮实跑暴露两个 harness 问题并修正：并发挂载共用服务子树/queue group 时请求可能落到只注册了别的 variant 方法的 Mount 导致 `Unimplemented`（改为每次调用唯一服务子树）；`StreamTracker.Live` 在回调执行前减计数导致 `client-logger-panic` 偶发误报回调未命中（改为等待回调计数后再断言）。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
