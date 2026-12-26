@@ -193,6 +193,34 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `slow-consumer --seed 1`（默认 8s/2 workers/5 services）：101 calls，stream-queue-overflow 33 次均 `response queue overflowed`、pool-drop-isolation 34 次均 `response inbox pool dropped`、control 34 次均成功，strict/lenient PASS；`--seed 2`：101 calls PASS。
 - `go run -race ./cmd/chaos run --scenario credit-stall --seed 1 --duration 6s --workers 4 --services 5`：58 calls PASS；`go run -race ... slow-consumer --seed 1 --duration 6s --workers 2 --services 5`：68 calls PASS，无 data race。
 
+## ADR-CL-018 `restart-opening` 与 `cancel-loss` 定向场景
+
+**状态**：已采纳
+
+#11 需要短时稳定命中 opening 阶段 Transport/连接停止与 cancel 帧丢失/延迟，并明确区分显式停止 Transport 与真实连接丢失的边界。新增 scenario `restart-opening` 与 `cancel-loss`（level 同名）：`restart-opening` 默认 `duration=10s`、`workers=4`、`services=5`，`cancel-loss` 默认 `duration=8s`、`workers=4`、`services=5`，两者 `call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/restart_opening.go` 与 `cancel_loss.go`；`flow_common.go` 增加按场景选择的对称 keepalive 选项与独立连接/Transport 辅助函数，`runner.go` 在 setup 中只为这两个场景给共享客户端 Transport 与 `Mount` 追加 keepalive，并写入 `setup/keepalive`；其他场景继续使用默认 30s/90s。两个场景复用 `executeFlowScenario` 的初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle，以及 `summary.json`/`report.md`/reproduce 结构。
+
+`restart-opening`（200ms interval / 600ms timeout，宽限期 `min(interval,5s)=200ms`）：
+- 帧级规则：`server -> client` 的 `ready` 延迟 80ms，使停止/断开动作落在 opening 握手内，并在宽限期结束前有迟到 ready 可达；每次调用使用独立 NATS 连接、Transport 与 Client，避免不同变体互相干扰。
+- 6 个变体按 worker/call/seed 轮转：
+  - `transport-close-ready` / `transport-shutdown-ready`：分别执行显式 `Transport.Close` 与 2s 限时 `Shutdown`；流在宽限期内收到迟到 ready 后发布 cancel，`Receive` 返回 `canceled` + `transport is closed`，服务端以 `canceled` 结束。
+  - `transport-shutdown-expired`：25ms 限时 `Shutdown` 在宽限期结束前返回 `context.DeadlineExceeded`，但后台宽限期继续保留响应路由并在 ready 到达时 cancel/清理；`Receive` 仍返回 `canceled` + `transport is closed`；`flow-check` 记录到期命中。
+  - `replace-transport`：opening 期间先创建替换连接中的新连接/Transport/Client，再对旧 Transport 执行 `Close` 并关闭旧连接；旧调用以 `canceled` + `transport is closed` 结束，新 Transport 上的 `/svc01/Count` 4 条控制调用必须成功（`flow-check`）。
+  - `close-flush-reset`：`Transport.Close` 返回后立即关闭底层 NATS 连接；Close 已等待宽限期排空并 flush cancel，`flow-check` 记录 close 耗时，服务端应通过 cancel 而非 keepalive 超时结束。
+  - `conn-reset`：真实连接丢失——opening 中直接关闭底层 `*nats.Conn`（不调用 `Transport.Close`）；响应池随订阅关闭触发 `abortAll`，流立即 abort 且不进入宽限期，`Receive` 返回 `unavailable` + `NATS connection closed`，同一 Transport 新调用被拒绝为 `unavailable`（`flow-check` 校验）；服务端 handler 只能等 600ms keepalive 超时后以 `canceled` 释放，且不发送 end 帧。
+
+`cancel-loss`（100ms interval / 400ms timeout，keepalive timeout 400ms）：
+- 帧级规则：`client -> server` 的 `cancel` 帧对 `/svc01/Count`、`/svc04/Count`、`/svc03/Echo` 丢弃；对 `/svc02/Count` 延迟 800ms（晚于 400ms keepalive 超时）。
+- 4 个变体按 worker/call/seed 轮转：`cancel-drop-server`（server-stream 100 条，收到首条响应后 `Close` 发 cancel，被丢弃）、`cancel-delay-server`（同上，cancel 延迟 800ms；使用独立客户端连接，避免延迟帧阻塞共享连接的 c2s 管道）、`cancel-drop-bidi`（bidi 发 1 条收 1 条回显后 `Close`，cancel 被丢弃）、`cancel-drop-release`（server-stream cancel 被丢弃后立即用同一共享 Transport 和独立 `connect.NewClientContext` 调 `/svc05/Count` 4 条控制调用，必须成功，`flow-check` 记录）。
+- 客户端在 `Close` 后再次 `Receive` 立即得到 `canceled` + `context canceled`，本地流资源同步释放；服务端 handler 阻塞在 credit 或下一次 `Receive`，因未收到 cancel 而在 400ms keepalive 超时后以 `canceled` 结束、移除路由且不发 end 帧，延迟到达的 cancel 被静默丢弃。`calls.jsonl` 校验期望错误码与消息，oracle 校验两侧 metrics `Started-Ended=Live`、最终 `Live=0`、micro STATS 对账与资源基线；未把场景内部校验写入 `ProtocolNote`。
+
+**边界区分**：显式 `Transport.Close`/`Shutdown` 保留 protocol.md §10.5 宽限期（ADR-098），允许结果为 `canceled` + `transport is closed`，并在返回前 flush cancel；真实连接丢失（`conn-reset`）走 `abortAll` 立即中止，允许结果为 `unavailable` + `NATS connection closed`，服务端释放依赖 keepalive 超时。定向调用用 `ExpectedCode`/`ExpectedErrorContains` 精确锁定这两类结果，服务端 keepalive 的 `canceled` 沿用 oracle/micro 既有忽略集合，不增加未分类噪声；本决策不提前实现 #12/#13 的全量连接丢失分类或细粒度排空断言。
+
+**证据**（Go 1.27.5，Windows；`bin/nats-server.exe` v2.15.4）：
+- 改动的 Go 文件 `gofmt -l` 无输出（Windows 工作区未改动的 CRLF 文件会被 `gofmt -l .` 列出）；`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过。
+- `restart-opening --seed 1`（默认 10s/4 workers/5 services）：100 calls，6 变体 16–17 次，strict/lenient PASS，最终 metrics `Live=0`；`--seed 2`：101 calls PASS。
+- `cancel-loss --seed 1`（默认 8s/4 workers/5 services）：80 calls，4 变体各 20 次，均 `canceled` + `context canceled`，strict/lenient PASS，最终 metrics `Live=0`；`--seed 2`：80 calls PASS。
+- `go run -race ./cmd/chaos run --scenario restart-opening --seed 1 --duration 5s --workers 2 --services 5`：42 calls PASS；`go run -race ... cancel-loss --seed 1 --duration 5s --workers 2 --services 5`：26 calls PASS，无 data race。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

@@ -346,6 +346,24 @@ func (r *Runner) setup(ctx context.Context) error {
 			"rules": describeFlowRules(rules),
 		})
 	}
+	if r.cfg.Scenario == restartOpeningScenario {
+		proxy.SetFrameFaults([]fault.FrameFault{{
+			Action:    fault.FrameDelay,
+			Direction: fault.ServerToClient,
+			Frames:    []string{"ready"},
+			Delay:     restartReadyDelay,
+		}})
+		r.event("setup", "frame-faults", "restart-opening ready delay installed", map[string]any{
+			"rules": []string{"action=delay,direction=s2c,frames=ready,delay=" + restartReadyDelay.String()},
+		})
+	}
+	if r.cfg.Scenario == cancelLossScenario {
+		rules := r.cancelLossRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "cancel-loss rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {
@@ -398,7 +416,15 @@ func (r *Runner) setup(ctx context.Context) error {
 		return err
 	}
 	r.clientConn = clientConn
-	transport, err := connectnats.NewTransport(clientConn, connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient)))
+	clientOptions := []connectnats.Option{connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient))}
+	clientOptions = append(clientOptions, r.scenarioKeepaliveOptions()...)
+	if interval, timeout, ok := r.scenarioKeepalive(); ok {
+		r.event("setup", "keepalive", "scenario keepalive configured", map[string]any{
+			"interval": interval.String(),
+			"timeout":  timeout.String(),
+		})
+	}
+	transport, err := connectnats.NewTransport(clientConn, clientOptions...)
 	if err != nil {
 		return fmt.Errorf("NewTransport: %w", err)
 	}
@@ -538,6 +564,7 @@ func (r *Runner) mountOne(name string, serviceIndexes []int, withMicro bool) (*m
 		connectnats.WithMetrics(r.metrics.MetricsForSide(side)),
 		connectnats.WithMaxConcurrentCalls(maxMountedCalls),
 	}
+	options = append(options, r.scenarioKeepaliveOptions()...)
 	if withMicro {
 		options = append(options, connectnats.WithMicroDiscovery(toFrameworkMicro(r.topo.MicroConfig())))
 	}

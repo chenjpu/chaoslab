@@ -73,11 +73,29 @@ func (r *Runner) executeFlowScenario(ctx context.Context, name string, variants 
 	return nil
 }
 
-func (r *Runner) withDedicatedClient(options []connectnats.Option, fn func(*connect.Client) invokeResult) invokeResult {
-	var out invokeResult
-	conn, err := nats.Connect(
+func (r *Runner) scenarioKeepalive() (time.Duration, time.Duration, bool) {
+	switch r.cfg.Scenario {
+	case restartOpeningScenario:
+		return restartKeepaliveInterval, restartKeepaliveTimeout, true
+	case cancelLossScenario:
+		return cancelKeepaliveInterval, cancelKeepaliveTimeout, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func (r *Runner) scenarioKeepaliveOptions() []connectnats.Option {
+	interval, timeout, ok := r.scenarioKeepalive()
+	if !ok {
+		return nil
+	}
+	return []connectnats.Option{connectnats.WithKeepalive(interval, timeout)}
+}
+
+func (r *Runner) dedicatedNatsConn(name string) (*nats.Conn, error) {
+	return nats.Connect(
 		r.proxy.URL(),
-		nats.Name("chaos-flow"),
+		nats.Name(name),
 		nats.NoReconnect(),
 		nats.Timeout(2*time.Second),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
@@ -89,14 +107,37 @@ func (r *Runner) withDedicatedClient(options []connectnats.Option, fn func(*conn
 			})
 		}),
 	)
+}
+
+func (r *Runner) dedicatedTransport(conn *nats.Conn, options ...connectnats.Option) (*connectnats.Transport, error) {
+	allOptions := []connectnats.Option{connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient))}
+	allOptions = append(allOptions, r.scenarioKeepaliveOptions()...)
+	allOptions = append(allOptions, options...)
+	return connectnats.NewTransport(conn, allOptions...)
+}
+
+func (r *Runner) newDedicatedClientSetup(name string) (*nats.Conn, *connectnats.Transport, *connect.Client, error) {
+	conn, err := r.dedicatedNatsConn(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	transport, err := r.dedicatedTransport(conn)
+	if err != nil {
+		conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, transport, connect.NewClient(transport), nil
+}
+
+func (r *Runner) withDedicatedClient(options []connectnats.Option, fn func(*connect.Client) invokeResult) invokeResult {
+	var out invokeResult
+	conn, err := r.dedicatedNatsConn("chaos-flow")
 	if err != nil {
 		out.err = err
 		return out
 	}
 	defer conn.Close()
-	allOptions := []connectnats.Option{connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient))}
-	allOptions = append(allOptions, options...)
-	transport, err := connectnats.NewTransport(conn, allOptions...)
+	transport, err := r.dedicatedTransport(conn, options...)
 	if err != nil {
 		out.err = err
 		return out

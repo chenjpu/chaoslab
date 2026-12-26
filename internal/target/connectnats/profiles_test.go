@@ -80,17 +80,20 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		workers int
+		name     string
+		workers  int
+		duration time.Duration
 	}{
-		{name: "credit-stall", workers: 4},
-		{name: "slow-consumer", workers: 2},
+		{name: "credit-stall", workers: 4, duration: 8 * time.Second},
+		{name: "slow-consumer", workers: 2, duration: 8 * time.Second},
+		{name: "restart-opening", workers: 4, duration: 10 * time.Second},
+		{name: "cancel-loss", workers: 4, duration: 8 * time.Second},
 	} {
 		cfg, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1})
 		if err != nil {
 			t.Fatalf("%s defaults: %v", tc.name, err)
 		}
-		if cfg.Duration != 8*time.Second || cfg.Workers != tc.workers || cfg.Services != 5 ||
+		if cfg.Duration != tc.duration || cfg.Workers != tc.workers || cfg.Services != 5 ||
 			cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
 			t.Fatalf("unexpected %s defaults: %+v", tc.name, cfg)
 		}
@@ -117,6 +120,10 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"credit-stall extra frame faults", model.Config{Scenario: "credit-stall", FrameFaults: []string{"action=drop"}}},
 		{"slow-consumer extra faults", model.Config{Scenario: "slow-consumer", FaultSet: []string{"proxy-delay"}}},
 		{"slow-consumer extra frame faults", model.Config{Scenario: "slow-consumer", FrameFaults: []string{"action=drop"}}},
+		{"restart-opening extra faults", model.Config{Scenario: "restart-opening", FaultSet: []string{"proxy-delay"}}},
+		{"restart-opening extra frame faults", model.Config{Scenario: "restart-opening", FrameFaults: []string{"action=drop"}}},
+		{"cancel-loss extra faults", model.Config{Scenario: "cancel-loss", FaultSet: []string{"proxy-delay"}}},
+		{"cancel-loss extra frame faults", model.Config{Scenario: "cancel-loss", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

@@ -32,6 +32,10 @@ const (
 	LevelCreditStall = "credit-stall"
 	// LevelSlowConsumer is the targeted queue/pool overflow profile.
 	LevelSlowConsumer = "slow-consumer"
+	// LevelRestartOpening is the targeted opening-phase restart/close profile.
+	LevelRestartOpening = "restart-opening"
+	// LevelCancelLoss is the targeted dropped/delayed cancel frame profile.
+	LevelCancelLoss = "cancel-loss"
 )
 
 // Call outcomes recorded in the ledger.

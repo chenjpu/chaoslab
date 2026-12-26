@@ -165,6 +165,12 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == slowConsumerScenario {
 		return r.executeSlowConsumer(ctx)
 	}
+	if r.cfg.Scenario == restartOpeningScenario {
+		return r.executeRestartOpening(ctx)
+	}
+	if r.cfg.Scenario == cancelLossScenario {
+		return r.executeCancelLoss(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)
