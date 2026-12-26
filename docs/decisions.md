@@ -67,11 +67,26 @@ heavy profile 包含 1 MiB 的 unary payload。NATS 默认 `max_payload` 为 1,0
 
 `events.jsonl` 记录相对运行开始的 `offset_ms`；`resources.json` 同时保存基线、最终、early/late metrics 与代理计数（accepts/cuts/rejected/bytes/active/dial_fails）；`calls.jsonl` 保存调用起止故障快照与耗时。故障窗口以 UTC 时间和 Unix 毫秒双份记录，供 oracle 与外部脚本使用。
 
+## ADR-CL-009 第二批故障、故障窗口探针与允许码
+
+**状态**：已采纳
+
+在首版 5 个故障之后新增 6 个本地故障，`model.FaultSetAll` 与 light/heavy 默认集合扩展为 11 个：`proxy-bandwidth`（每方向 64 KiB/s 限速）、`proxy-flap`（140ms 断链 / 160ms 恢复循环）、`max-payload`（用 65536 字节上限重启 `nats-server`，窗口内同步发送 96 KiB 超限探针，结束后恢复 8 MiB 基线）、`client-cancel`（每次调用按 seed 交替 0–3ms cancel 或 deadline）、`client-restart`（新建连接/Transport/Client 原子替换后 `Close` 旧 Transport）、`client-shutdown`（同样替换后对旧 Transport 执行带 2s 超时的 `Shutdown`）。恢复阶段在所有普通探针后追加 96 KiB 大消息探针，验证基线 `max_payload` 已恢复。
+
+每个故障窗口启动 `faultProbeLoop`，持续发送 unary/client-stream/server-stream/bidi 探针（`max-payload` 额外发送大消息），避免负载 worker 被慢调用或断连占满时窗口内没有新调用；teardown 通过 `probeWG` 等待探针退出。strict 按窗口把允许错误码绑定到具体故障：`proxy-delay`/`proxy-bandwidth` 允许 `deadline_exceeded`/`unavailable`；`proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop` 允许 `unavailable`/`deadline_exceeded`/`data_loss`；`max-payload` 允许 `resource_exhausted`/`unavailable`/`deadline_exceeded`/`data_loss`；`service-shutdown` 允许 `unavailable`/`deadline_exceeded`/`canceled`；`client-cancel` 允许 `canceled`/`deadline_exceeded`；`client-restart`/`client-shutdown` 允许 `canceled`/`unavailable`/`deadline_exceeded`。lenient 仍使用统一传输类错误码集合。
+
+## ADR-CL-010 公开发布与隐私边界
+
+**状态**：已采纳
+
+`chaoslab` 公开托管在 `https://github.com/chenjpu/chaoslab`。ADR-CL-001 中“只在本地 `git init`，不创建远端”的本地开发阶段约束在公开发布后由本条目更新：`origin` 指向公开仓库，`main` 为默认分支；`bin/`、`artifacts/` 与本地运行产物继续由 `.gitignore` 排除，不进入公开历史。公开仓库只包含 harness 源码、测试、finding 报告、文档与设计决策；发布前检查工作区与历史中不包含本机绝对路径、用户名、凭据、令牌或内部地址，`go.mod` 中的 `replace` 保持指向同级 `../connectnats-go` 以维持独立仓库边界。
+
 ## 已知限制
 
-- 当前只实现单 NATS 实例与 5 种故障；3 节点集群/route、netem、ACL、慢消费者、配置重载、lame-duck、`max_payload` 降级、客户端侧故障与 burst 负载尚未实现。
+- 当前实现单 NATS 实例与 11 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
 - 同 seed 确定性覆盖拓扑、负载分布、payload 与抖动序列，但不保证 goroutine 调度和真实时间的逐次一致。
 - 端到端场景运行需要本地 `nats-server` 二进制，不在 `go test ./...` 中自动执行。
+- `artifacts/` 下的实跑产物（包括 F-001 引用的 `dev-linger-cancelonly`）不随仓库发布；finding 中的最小复现可通过 `CHAOSLAB_REPRO=1 go test ./repro/openingcancel -v -count=1` 重新运行。

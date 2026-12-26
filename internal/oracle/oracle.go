@@ -41,9 +41,15 @@ const (
 var strictFaultCodes = map[string]map[string]bool{
 	"proxy-delay":      {"deadline_exceeded": true, "unavailable": true},
 	"proxy-cut":        {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
+	"proxy-bandwidth":  {"deadline_exceeded": true, "unavailable": true},
+	"proxy-flap":       {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
 	"nats-kill":        {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
 	"nats-stop":        {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
+	"max-payload":      {"resource_exhausted": true, "unavailable": true, "deadline_exceeded": true, "data_loss": true},
 	"service-shutdown": {"unavailable": true, "deadline_exceeded": true, "canceled": true},
+	"client-cancel":    {"canceled": true, "deadline_exceeded": true},
+	"client-restart":   {"canceled": true, "unavailable": true, "deadline_exceeded": true},
+	"client-shutdown":  {"canceled": true, "unavailable": true, "deadline_exceeded": true},
 }
 
 var lenientTransportCodes = map[string]bool{

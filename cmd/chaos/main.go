@@ -49,7 +49,9 @@ Run flags:
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
-  proxy-delay, proxy-cut, nats-kill, nats-stop, service-shutdown
+  proxy-delay, proxy-bandwidth, proxy-cut, proxy-flap,
+  nats-kill, nats-stop, max-payload, service-shutdown,
+  client-cancel, client-restart, client-shutdown
 
 A missing bin/nats-server(.exe) is an error; set CHAOS_NATS_SERVER to use another binary.
 `
@@ -83,10 +85,16 @@ func list() {
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter")
+	fmt.Println("  proxy-bandwidth   cap each proxied direction at 64 KiB/s")
 	fmt.Println("  proxy-cut         close and reject proxy connections, then restore")
+	fmt.Println("  proxy-flap        repeated cut/restore cycles on the proxy link")
 	fmt.Println("  nats-kill         SIGKILL nats-server, hold it down, restart, wait for reconnect")
 	fmt.Println("  nats-stop         graceful nats-server stop, hold it down, restart, wait for reconnect")
+	fmt.Println("  max-payload       restart nats-server with 64 KiB max_payload, then restore 8 MiB")
 	fmt.Println("  service-shutdown  Shutdown the primary mount under load, then remount it")
+	fmt.Println("  client-cancel     cancel or expire the context of each call during the window")
+	fmt.Println("  client-restart    rebuild the client transport and close the old one")
+	fmt.Println("  client-shutdown   rebuild the client transport and Shutdown the old one")
 }
 
 func runScenario(args []string) int {

@@ -1,6 +1,13 @@
 # ChaosLab
 
-ChaosLab 是 `connectnats-go` 的独立混沌测试工程。它通过本地 `replace` 指向 `../connectnats-go`，不修改被测仓库的线协议、Go API 和选项默认值，也不默认纳入被测仓库的 `go test ./...`。
+ChaosLab 是 `connectnats-go` 的独立混沌测试工程，公开仓库位于 <https://github.com/chenjpu/chaoslab>。它通过本地 `replace` 指向 `../connectnats-go`，不修改被测仓库的线协议、Go API 和选项默认值，也不默认纳入被测仓库的 `go test ./...`。
+
+克隆时把被测仓库放在同级目录 `connectnats-go`：
+
+```sh
+git clone https://github.com/chenjpu/chaoslab.git
+git clone https://github.com/chenjpu/connectnats.git connectnats-go
+```
 
 目标不是验证业务代码，而是让被测框架在真实 NATS 进程、流式/非流式调用、多个服务、并发负载与运行中故障下暴露自身问题；每次运行都落盘可复现的调用账本、故障时间线、指标、资源快照和双口径 oracle 判定。
 
@@ -56,19 +63,25 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 ## 当前故障
 
-本轮仅覆盖本地环境（单 NATS 进程 + loopback TCP 代理）：
+当前仅覆盖本地环境（单 NATS 进程 + loopback TCP 代理），默认 light/heavy 使用全部 11 个故障：
 
 | 故障 | 注入方式 |
 | --- | --- |
 | `proxy-delay` | 代理上设置 75ms 单向延迟 + 最多 50ms 的 seed 抖动，结束后恢复链路 |
 | `proxy-cut` | 代理关闭现有连接并拒绝新连接，结束后恢复；覆盖断链重连 |
+| `proxy-bandwidth` | 代理限速 64 KiB/s（每个方向），结束后恢复链路 |
+| `proxy-flap` | 代理按 140ms 断链 / 160ms 恢复循环抖动，结束后恢复链路 |
 | `nats-kill` | 杀掉 `nats-server` 进程，保持下线一段时间后重启并等待所有连接重连 |
 | `nats-stop` | 调用 `nats-server -sl stop=<pid>` 走优雅停止；Windows 上该命令返回 Access denied，harness 记录事件与警告后回退到 Kill，随后重启并等待重连 |
+| `max-payload` | 用 `max_payload: 65536` 的配置重启 `nats-server`，窗口内同步发送 96 KiB 超限探针，结束后恢复 8 MiB 基线配置 |
 | `service-shutdown` | 对主 mount 调用 `Service.Shutdown`，保持下线一段时间后重新 `Mount` 并重新发布 micro discovery（新 generation side） |
+| `client-cancel` | 每次调用按 seed 交替在 0–3ms 取消或设置 deadline，窗口结束恢复普通调用 |
+| `client-restart` | 新建 NATS 连接/Transport/Client 并原子替换，随后 `Close` 旧 Transport，窗口结束沿用新客户端 |
+| `client-shutdown` | 与 `client-restart` 相同的替换流程，但对旧 Transport 调用带 2s 超时的 `Shutdown` |
 
-每个故障结束后会等待 `--settle`，再执行恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
+每个故障窗口期间，除负载 worker 外还有 `faultProbeLoop` 持续发送 unary/client-stream/server-stream/bidi 探针（`max-payload` 窗口额外发送 96 KiB 超限探针），保证短窗口或断连导致 worker 被占满时仍有每类调用落在窗口内；`probeWG` 在 teardown 前等待这些探针结束。每个故障结束后会等待 `--settle`，再执行恢复探针、96 KiB 大消息恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
 
-尚未纳入本轮、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、`max_payload` 降级、客户端侧故障（cancel/deadline/Close/Shutdown/回调 panic）、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
+尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
 ## Oracle 双判定
 
@@ -86,9 +99,12 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 两套判定的差异：
 
 - **strict**：错误码必须落在与该调用生命周期重叠的具体故障窗口所允许的集合内，且故障结束后的宽限期为 1s。
-  - `proxy-delay`：`deadline_exceeded`、`unavailable`
-  - `proxy-cut` / `nats-kill` / `nats-stop`：`unavailable`、`deadline_exceeded`、`data_loss`
+  - `proxy-delay` / `proxy-bandwidth`：`deadline_exceeded`、`unavailable`
+  - `proxy-cut` / `proxy-flap` / `nats-kill` / `nats-stop`：`unavailable`、`deadline_exceeded`、`data_loss`
+  - `max-payload`：`resource_exhausted`、`unavailable`、`deadline_exceeded`、`data_loss`
   - `service-shutdown`：`unavailable`、`deadline_exceeded`、`canceled`
+  - `client-cancel`：`canceled`、`deadline_exceeded`
+  - `client-restart` / `client-shutdown`：`canceled`、`unavailable`、`deadline_exceeded`
 - **lenient**：只要调用与某个故障窗口重叠（含故障结束后 3s 宽限），就允许连接层明确的传输类错误码：`canceled`、`deadline_exceeded`、`unavailable`、`data_loss`、`resource_exhausted`、`aborted`；但仍禁止故障期外的错误、挂起、panic 逃逸、静默成功/数据损坏、资源泄漏和恢复失败。
 
 micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初始阶段和最终阶段都会检查：type、name/version/description/metadata、endpoint 列表及其 subject/queue group；最终 STATS 还会和 server metrics 对账。micro 自身的 `$SRV.>` 请求不计入数据面 metrics。
@@ -109,6 +125,10 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - `nats-server.log`、`nats.conf`：外部 NATS 服务端日志与 harness 生成的配置。
 
 `schema` 定义见 `internal/model/model.go`。
+
+## 已知 finding
+
+- [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可复现。
 
 ## 确定性
 

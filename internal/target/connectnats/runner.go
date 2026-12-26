@@ -47,6 +47,12 @@ const (
 	// harness does not manufacture resource exhaustion during ordinary load.
 	maxMountedCalls = 4096
 
+	// baselineMaxPayload allows heavy 1 MiB payloads plus framing. A
+	// max-payload fault restarts the server with degradedMaxPayload.
+	baselineMaxPayload = 8 << 20
+	degradedMaxPayload = 64 << 10
+	bandwidthCap       = 64 << 10
+
 	quiescentHold = 150 * time.Millisecond
 )
 
@@ -69,14 +75,17 @@ type Runner struct {
 	natsVersion  string
 	targetCommit string
 
-	natsProc    *fault.NatsProcess
-	proxy       *fault.Proxy
-	clientConn  *nats.Conn
-	mountConns  map[string]*nats.Conn
-	monitorConn *nats.Conn
-	transport   *connectnats.Transport
-	client      *connect.Client
-	metrics     *MetricsRecorder
+	natsProc     *fault.NatsProcess
+	natsBaseConf string
+	proxy        *fault.Proxy
+	clientConn   *nats.Conn
+	mountConns   map[string]*nats.Conn
+	monitorConn  *nats.Conn
+	clientMu     sync.RWMutex
+	transport    *connectnats.Transport
+	client       *connect.Client
+	metrics      *MetricsRecorder
+	probeWG      sync.WaitGroup
 
 	mountsMu    sync.Mutex
 	mounts      map[string]*mountState
@@ -270,11 +279,12 @@ func (r *Runner) setup(ctx context.Context) error {
 	logPath := filepath.Join(r.store.Dir(), "nats-server.log")
 	// Payload profiles include ~1 MiB messages; the NATS default 1 MB limit is
 	// below the framed on-wire size, so the baseline server allows 8 MiB. A
-	// max_payload degradation fault is expected to restart it with a lower cap.
-	confPath := filepath.Join(r.store.Dir(), "nats.conf")
-	if err := os.WriteFile(confPath, []byte("max_payload: 8388608\n"), 0o644); err != nil {
-		return fmt.Errorf("write nats.conf: %w", err)
+	// max_payload degradation fault restarts it with a lower cap.
+	confPath, err := r.writeNatsConf("nats.conf", baselineMaxPayload)
+	if err != nil {
+		return err
 	}
+	r.natsBaseConf = confPath
 	proc, err := fault.StartNats(bin, "127.0.0.1", 0, logPath, "-c", confPath)
 	if err != nil {
 		return err
@@ -375,6 +385,29 @@ func (r *Runner) connectNats(name string) (*nats.Conn, error) {
 		"url":  url,
 	})
 	return conn, nil
+}
+
+func (r *Runner) hasActiveFault(kind string) bool {
+	r.faultsMu.Lock()
+	defer r.faultsMu.Unlock()
+	return r.activeFault[kind] > 0
+}
+
+// currentClient returns the active client. Workers call it at the start of
+// each call so a client-restart fault can swap transports safely.
+func (r *Runner) currentClient() *connect.Client {
+	r.clientMu.RLock()
+	defer r.clientMu.RUnlock()
+	return r.client
+}
+
+func (r *Runner) writeNatsConf(name string, maxPayload int) (string, error) {
+	path := filepath.Join(r.store.Dir(), name)
+	content := fmt.Sprintf("max_payload: %d\n", maxPayload)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", fmt.Errorf("write %s: %w", name, err)
+	}
+	return path, nil
 }
 
 func (r *Runner) buildServer(serviceIndexes []int) *connect.Server {
@@ -676,8 +709,10 @@ func (r *Runner) releaseRunState() {
 	r.checksMu.Lock()
 	r.checks = nil
 	r.checksMu.Unlock()
+	r.clientMu.Lock()
 	r.transport = nil
 	r.client = nil
+	r.clientMu.Unlock()
 	r.clientConn = nil
 	r.mountConns = nil
 	r.monitorConn = nil

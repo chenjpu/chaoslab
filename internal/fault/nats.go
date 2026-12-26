@@ -237,6 +237,21 @@ func (p *NatsProcess) StopGraceful(timeout time.Duration) error {
 	return nil
 }
 
+// RestartWithConfig starts nats-server again after it has been stopped using
+// the given config file in place of the previous one. It fails if the old
+// process is still running and leaves the new arguments in place for later
+// Restart calls.
+func (p *NatsProcess) RestartWithConfig(configPath string, timeout time.Duration) error {
+	p.mu.Lock()
+	if p.cmd != nil {
+		p.mu.Unlock()
+		return errors.New("nats: RestartWithConfig called while process is running")
+	}
+	p.args = []string{"-a", p.host, "-p", strconv.Itoa(p.port), "-c", configPath}
+	p.mu.Unlock()
+	return p.Restart(timeout)
+}
+
 // Restart starts nats-server again after it has been stopped. It fails if the
 // old process is still running.
 func (p *NatsProcess) Restart(timeout time.Duration) error {

@@ -184,13 +184,19 @@ type MicroCheck struct {
 	CheckedAt     time.Time         `json:"checked_at"`
 }
 
-// FaultSetAll is the default local fault catalogue for light runs.
+// FaultSetAll is the default local fault catalogue for load runs.
 var FaultSetAll = []string{
 	"proxy-delay",
 	"proxy-cut",
+	"proxy-bandwidth",
+	"proxy-flap",
 	"nats-kill",
 	"service-shutdown",
 	"nats-stop",
+	"max-payload",
+	"client-cancel",
+	"client-restart",
+	"client-shutdown",
 }
 
 // FaultWindowsEnd returns the latest end time among completed windows.

@@ -22,6 +22,10 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"github.com/chenjpu/connectnats"
+	"github.com/nats-io/nats.go"
+
 	"github.com/chenjpu/chaoslab/internal/fault"
 	"github.com/chenjpu/chaoslab/internal/model"
 	"github.com/chenjpu/chaoslab/internal/oracle"
@@ -32,9 +36,15 @@ import (
 const (
 	faultProxyDelay      = "proxy-delay"
 	faultProxyCut        = "proxy-cut"
+	faultProxyBandwidth  = "proxy-bandwidth"
+	faultProxyFlap       = "proxy-flap"
 	faultNatsKill        = "nats-kill"
 	faultNatsStop        = "nats-stop"
+	faultMaxPayload      = "max-payload"
 	faultServiceShutdown = "service-shutdown"
+	faultClientCancel    = "client-cancel"
+	faultClientRestart   = "client-restart"
+	faultClientShutdown  = "client-shutdown"
 )
 
 type scheduledFault struct {
@@ -194,6 +204,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if err := r.runProbeSet(ctx, "recovery", "", true, false); err != nil {
 		return err
 	}
+	// A payload above the degraded max_payload must work again once the
+	// baseline server configuration is restored.
+	r.executeCall(r.directPlan("recovery", "large-payload", 0, 0, degradedMaxPayload+32<<10, 1, 0))
 	r.waitQuiescent(3 * time.Second)
 	r.event("recovery", "phase-end", "post-fault recovery probes complete", map[string]any{
 		"ledger_rows": r.ledgerRows.Load(),
@@ -260,6 +273,62 @@ func (r *Runner) runProbeSet(ctx context.Context, phase, prefix string, normal, 
 		}
 	}
 	return nil
+}
+
+// faultProbeLoop keeps a deterministic mix of calls arriving for the whole
+// active fault window. Load workers can all be parked in a call whose reply was
+// lost to an at-most-once disconnect; these probes guarantee every fault is
+// still exercised while it is active.
+func (r *Runner) faultProbeLoop(stop <-chan struct{}, seq int64, kind string) {
+	timeout := 1 * time.Second
+	if r.cfg.CallTimeout < timeout {
+		timeout = r.cfg.CallTimeout
+	}
+	type step struct {
+		name      string
+		methodIdx int
+		payload   int
+		streams   int
+	}
+	steps := []step{
+		{name: "unary", methodIdx: 0, payload: 64, streams: 1},
+		{name: "client", methodIdx: 1, payload: 16, streams: 4},
+		{name: "server", methodIdx: 2, payload: 0, streams: 8},
+		{name: "bidi", methodIdx: 3, payload: 32, streams: 4},
+	}
+	if kind == faultMaxPayload {
+		// A payload above degradedMaxPayload proves the lowered cap is seen
+		// by the client transport. Other faults skip it so one large probe
+		// does not monopolize a bandwidth-limited shared connection.
+		large := step{name: "large", methodIdx: 0, payload: degradedMaxPayload + 32<<10, streams: 1}
+		steps = append([]step{large}, steps...)
+	}
+	for cycle := 0; ; cycle++ {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		svcIdx := int((uint64(seq)*7 + uint64(cycle)) % uint64(len(r.topo.Services)))
+		for _, st := range steps {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			suffix := fmt.Sprintf("fault-%02d-%s-c%03d-%s", seq, kind, cycle, st.name)
+			plan := r.directPlan("load", suffix, svcIdx, st.methodIdx, st.payload, st.streams, 16)
+			plan.Timeout = timeout
+			r.executeCall(plan)
+		}
+		timer := time.NewTimer(15 * time.Millisecond)
+		select {
+		case <-stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -360,6 +429,7 @@ func (r *Runner) runLoad(ctx context.Context) error {
 	close(stop)
 	wg.Wait()
 	<-faultDone
+	r.probeWG.Wait()
 
 	if faultErr != nil && !errors.Is(faultErr, context.Canceled) {
 		return fmt.Errorf("fault injection: %w", faultErr)
@@ -383,6 +453,12 @@ func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration
 		"target":  win.Target,
 		"planned": active.String(),
 	})
+	probeStop := make(chan struct{})
+	r.probeWG.Add(1)
+	go func() {
+		defer r.probeWG.Done()
+		r.faultProbeLoop(probeStop, seq, kind)
+	}()
 
 	var err error
 	func() {
@@ -391,8 +467,9 @@ func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration
 				err = fmt.Errorf("fault %s panicked: %v", kind, p)
 			}
 		}()
-		err = r.applyFault(ctx, kind, active)
+		err = r.applyFault(ctx, kind, active, seq)
 	}()
+	close(probeStop)
 
 	ended := time.Now().UTC()
 	win.EndedAt = ended
@@ -416,18 +493,20 @@ func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration
 
 func (r *Runner) faultTarget(kind string) string {
 	switch kind {
-	case faultProxyDelay, faultProxyCut:
+	case faultProxyDelay, faultProxyCut, faultProxyBandwidth, faultProxyFlap:
 		return "proxy:nats-link"
-	case faultNatsKill, faultNatsStop:
+	case faultNatsKill, faultNatsStop, faultMaxPayload:
 		return "nats-server"
 	case faultServiceShutdown:
 		return "mount:" + mountPrimary
+	case faultClientCancel, faultClientRestart, faultClientShutdown:
+		return "client:transport"
 	default:
 		return "unknown"
 	}
 }
 
-func (r *Runner) applyFault(ctx context.Context, kind string, active time.Duration) error {
+func (r *Runner) applyFault(ctx context.Context, kind string, active time.Duration, seq int64) error {
 	switch kind {
 	case faultProxyDelay:
 		r.proxy.SetLatency(75 * time.Millisecond)
@@ -438,15 +517,198 @@ func (r *Runner) applyFault(ctx context.Context, kind string, active time.Durati
 		r.proxy.Cut()
 		defer r.proxy.Restore()
 		return sleepCtx(ctx, active)
+	case faultProxyBandwidth:
+		r.proxy.SetRateLimit(bandwidthCap)
+		defer r.proxy.ResetLink()
+		return sleepCtx(ctx, active)
+	case faultProxyFlap:
+		return r.flapProxy(ctx, active)
 	case faultNatsKill:
 		return r.restartNats(ctx, active, false)
 	case faultNatsStop:
 		return r.restartNats(ctx, active, true)
+	case faultMaxPayload:
+		return r.degradeMaxPayload(ctx, active, seq)
 	case faultServiceShutdown:
 		return r.remountAfterShutdown(ctx, active)
+	case faultClientCancel:
+		// executeCall consults activeFault[client-cancel] and installs a
+		// short-lived cancel/deadline context for each call in this window.
+		return sleepCtx(ctx, active)
+	case faultClientRestart:
+		return r.rebuildClient(ctx, active, false)
+	case faultClientShutdown:
+		return r.rebuildClient(ctx, active, true)
 	default:
 		return fmt.Errorf("unknown fault %q", kind)
 	}
+}
+
+// flapProxy cycles the link between cut and restored while the fault window is
+// active, so peers see repeated disconnects and reconnect races.
+func (r *Runner) flapProxy(ctx context.Context, active time.Duration) error {
+	deadline := time.Now().Add(active)
+	const downFor = 140 * time.Millisecond
+	const upFor = 160 * time.Millisecond
+	defer r.proxy.Restore()
+	for {
+		r.proxy.Cut()
+		if err := sleepCtx(ctx, minDuration(downFor, time.Until(deadline))); err != nil {
+			return err
+		}
+		r.proxy.Restore()
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		if err := sleepCtx(ctx, minDuration(upFor, time.Until(deadline))); err != nil {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+	}
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if b < a {
+		return b
+	}
+	return a
+}
+
+// degradeMaxPayload restarts nats-server with a lower max_payload for the
+// planned window and always restores the baseline configuration afterwards.
+func (r *Runner) degradeMaxPayload(ctx context.Context, active time.Duration, seq int64) error {
+	if r.natsProc == nil {
+		return errors.New("nats-server process is not running")
+	}
+	degradedConf, err := r.writeNatsConf("nats-degraded.conf", degradedMaxPayload)
+	if err != nil {
+		return err
+	}
+	started := time.Now()
+	var errs []error
+	addErr := func(e error) {
+		if e != nil {
+			errs = append(errs, e)
+		}
+	}
+	down := func(reason string) {
+		pid := r.natsProc.Pid()
+		addErr(r.natsProc.Kill())
+		r.event("load", "nats-down", "nats-server stopped for max_payload change", map[string]any{
+			"pid":    pid,
+			"reason": reason,
+		})
+	}
+	up := func(conf string, maxPayload int) error {
+		if err := r.natsProc.RestartWithConfig(conf, 10*time.Second); err != nil {
+			return fmt.Errorf("restart nats-server (max_payload %d): %w", maxPayload, err)
+		}
+		r.event("load", "nats-up", "nats-server restarted", map[string]any{
+			"pid":         r.natsProc.Pid(),
+			"max_payload": maxPayload,
+		})
+		return r.waitConnected(5 * time.Second)
+	}
+
+	down("degrade")
+	if err := up(degradedConf, degradedMaxPayload); err != nil {
+		addErr(err)
+	} else {
+		r.event("load", "max-payload-degraded", "nats-server max_payload lowered", map[string]any{
+			"max_payload": degradedMaxPayload,
+		})
+		// Synchronously probe the degraded server so every short fault window
+		// records at least one oversized request while the cap is lowered.
+		remaining := time.Until(started.Add(active))
+		probeTimeout := minDuration(time.Second, remaining)
+		if probeTimeout < 200*time.Millisecond {
+			probeTimeout = 200 * time.Millisecond
+		}
+		probePlan := r.directPlan("load", fmt.Sprintf("fault-%02d-max-payload-degraded", seq), 0, 0, degradedMaxPayload+32<<10, 1, 0)
+		probePlan.Timeout = probeTimeout
+		rec := r.executeCall(probePlan)
+		r.event("load", "max-payload-probe", "oversized probe during degraded max_payload", map[string]any{
+			"call":       rec.ID,
+			"outcome":    rec.Outcome,
+			"error_code": rec.ErrorCode,
+			"payload":    rec.PayloadBytes,
+		})
+		if rec.Outcome == model.OutcomeOK {
+			r.warn("max-payload: oversized probe unexpectedly succeeded while max_payload was degraded")
+		}
+		addErr(sleepUntil(ctx, started.Add(active)))
+	}
+	down("restore")
+	if err := up(r.natsBaseConf, baselineMaxPayload); err != nil {
+		addErr(err)
+	}
+	return errors.Join(errs...)
+}
+
+// rebuildClient swaps in a fresh transport and client, then closes or shuts
+// down the previous transport so calls in flight observe a deliberate stop.
+func (r *Runner) rebuildClient(ctx context.Context, active time.Duration, graceful bool) error {
+	started := time.Now()
+	oldTransport, oldConn, err := r.swapClientTransport()
+	if err != nil {
+		return err
+	}
+	var stopErr error
+	if graceful {
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopErr = oldTransport.Shutdown(sctx)
+		cancel()
+	} else {
+		stopErr = oldTransport.Close()
+	}
+	if oldConn != nil && !oldConn.IsClosed() {
+		oldConn.Close()
+	}
+	r.event("load", "client-restart", "client transport rebuilt", map[string]any{
+		"graceful":    graceful,
+		"stop_error":  errorString(stopErr),
+		"rebuild_ms":  float64(time.Since(started).Microseconds()) / 1000,
+		"new_conn_ok": r.connectedClient(),
+	})
+	sleepErr := sleepUntil(ctx, started.Add(active))
+	return errors.Join(stopErr, sleepErr)
+}
+
+// swapClientTransport creates a new NATS connection, transport, and client,
+// installs them atomically, and returns the previous transport and connection.
+func (r *Runner) swapClientTransport() (*connectnats.Transport, *nats.Conn, error) {
+	conn, err := r.connectNats("chaos-client-rebuild")
+	if err != nil {
+		return nil, nil, err
+	}
+	transport, err := connectnats.NewTransport(conn, connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient)))
+	if err != nil {
+		conn.Close()
+		return nil, nil, fmt.Errorf("NewTransport (rebuild): %w", err)
+	}
+	client := connect.NewClient(transport)
+	r.clientMu.Lock()
+	oldTransport := r.transport
+	oldConn := r.clientConn
+	r.transport = transport
+	r.client = client
+	r.clientConn = conn
+	r.clientMu.Unlock()
+	if oldTransport == nil {
+		_ = transport.Close()
+		conn.Close()
+		return nil, nil, errors.New("client transport was not initialized")
+	}
+	return oldTransport, oldConn, nil
+}
+
+func (r *Runner) connectedClient() bool {
+	r.clientMu.RLock()
+	conn := r.clientConn
+	r.clientMu.RUnlock()
+	return conn != nil && conn.IsConnected()
 }
 
 func faultDownDuration(active time.Duration) time.Duration {

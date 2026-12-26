@@ -51,6 +51,7 @@ type callPlan struct {
 	StreamCount  int
 	ExpectedCode string
 	Recovery     bool
+	Timeout      time.Duration
 }
 
 type invokeResult struct {
@@ -134,19 +135,20 @@ func safeClose(stream connect.ClientStream) {
 
 func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	method := &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
+	client := r.currentClient()
 	switch plan.Shape {
 	case model.ShapeUnary:
-		return r.invokeUnary(ctx, plan, method)
+		return invokeUnary(ctx, client, plan, method)
 	case model.ShapeClient:
-		return r.invokeClientStream(ctx, plan, method)
+		return invokeClientStream(ctx, client, plan, method)
 	case model.ShapeServer:
-		return r.invokeServerStream(ctx, plan, method)
+		return invokeServerStream(ctx, client, plan, method)
 	default:
-		return r.invokeBidi(ctx, plan, method)
+		return invokeBidi(ctx, client, plan, method)
 	}
 }
 
-func (r *Runner) invokeUnary(ctx context.Context, plan callPlan, method *MethodDef) invokeResult {
+func invokeUnary(ctx context.Context, client *connect.Client, plan callPlan, method *MethodDef) invokeResult {
 	var out invokeResult
 	payload := payloadBytes(plan.PayloadSeed, 0, planSize(plan, 0))
 	expected := sha256.New()
@@ -156,7 +158,7 @@ func (r *Runner) invokeUnary(ctx context.Context, plan callPlan, method *MethodD
 	notePayload(&out, payload)
 
 	var res wrapperspb.BytesValue
-	err := r.client.CallUnary(ctx, method.Spec, &wrapperspb.BytesValue{Value: payload}, &res)
+	err := client.CallUnary(ctx, method.Spec, &wrapperspb.BytesValue{Value: payload}, &res)
 	if err != nil {
 		out.err = err
 		return out
@@ -168,9 +170,9 @@ func (r *Runner) invokeUnary(ctx context.Context, plan callPlan, method *MethodD
 	return out
 }
 
-func (r *Runner) invokeClientStream(ctx context.Context, plan callPlan, method *MethodDef) invokeResult {
+func invokeClientStream(ctx context.Context, client *connect.Client, plan callPlan, method *MethodDef) invokeResult {
 	var out invokeResult
-	stream, err := r.client.CallClientStream(ctx, method.Spec)
+	stream, err := client.CallClientStream(ctx, method.Spec)
 	if err != nil {
 		out.err = err
 		return out
@@ -229,7 +231,7 @@ func (r *Runner) invokeClientStream(ctx context.Context, plan callPlan, method *
 	return out
 }
 
-func (r *Runner) invokeServerStream(ctx context.Context, plan callPlan, method *MethodDef) invokeResult {
+func invokeServerStream(ctx context.Context, client *connect.Client, plan callPlan, method *MethodDef) invokeResult {
 	var out invokeResult
 	expected := sha256.New()
 	for i := 1; i <= plan.StreamCount; i++ {
@@ -238,7 +240,7 @@ func (r *Runner) invokeServerStream(ctx context.Context, plan callPlan, method *
 	out.expectedDigest = digestString(expected)
 	out.sent = 1
 
-	stream, err := r.client.CallServerStream(ctx, method.Spec, &wrapperspb.UInt64Value{Value: uint64(plan.StreamCount)})
+	stream, err := client.CallServerStream(ctx, method.Spec, &wrapperspb.UInt64Value{Value: uint64(plan.StreamCount)})
 	if err != nil {
 		out.err = err
 		return out
@@ -261,9 +263,9 @@ func (r *Runner) invokeServerStream(ctx context.Context, plan callPlan, method *
 	}
 }
 
-func (r *Runner) invokeBidi(ctx context.Context, plan callPlan, method *MethodDef) invokeResult {
+func invokeBidi(ctx context.Context, client *connect.Client, plan callPlan, method *MethodDef) invokeResult {
 	var out invokeResult
-	stream, err := r.client.CallClientStream(ctx, method.Spec)
+	stream, err := client.CallClientStream(ctx, method.Spec)
 	if err != nil {
 		out.err = err
 		return out
@@ -352,8 +354,30 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 		r.appendCall(rec)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.CallTimeout)
+	callTimeout := plan.Timeout
+	if callTimeout <= 0 {
+		callTimeout = r.cfg.CallTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
+	if r.hasActiveFault(faultClientCancel) {
+		// Alternate immediate cancellation with a 0-3ms deadline so calls hit
+		// both the pre-publish and in-flight cancellation paths.
+		delay := time.Duration((plan.PayloadSeed+r.cfg.Seed)%4) * time.Millisecond
+		if plan.PayloadSeed&1 == 0 {
+			cctx, ccancel := context.WithCancel(ctx)
+			timer := time.AfterFunc(delay, ccancel)
+			defer func() {
+				timer.Stop()
+				ccancel()
+			}()
+			ctx = cctx
+		} else {
+			cctx, ccancel := context.WithTimeout(ctx, delay)
+			defer ccancel()
+			ctx = cctx
+		}
+	}
 	ctx, info := connect.NewClientContext(ctx)
 	rec.Nonce = fmt.Sprintf("%016x", rng.SeedFor(plan.PayloadSeed^r.cfg.Seed, "nonce:"+plan.ID))
 	info.RequestHeader().Set(headerCall, plan.ID)
@@ -377,7 +401,7 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 		out.res = r.invoke(ctx, plan)
 	}()
 
-	watchdog := time.NewTimer(r.cfg.CallTimeout + 2*time.Second)
+	watchdog := time.NewTimer(callTimeout + 2*time.Second)
 	defer watchdog.Stop()
 	var out outcome
 	select {
@@ -385,7 +409,7 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 	case <-watchdog.C:
 		rec.Outcome = model.OutcomeHang
 		rec.ErrorCode = "hang"
-		rec.ErrorMessage = fmt.Sprintf("call did not return within %v (call timeout %v)", r.cfg.CallTimeout+2*time.Second, r.cfg.CallTimeout)
+		rec.ErrorMessage = fmt.Sprintf("call did not return within %v (call timeout %v)", callTimeout+2*time.Second, callTimeout)
 		finish()
 		return rec
 	}

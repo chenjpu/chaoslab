@@ -173,7 +173,9 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 
 func knownFault(kind string) bool {
 	switch kind {
-	case "proxy-delay", "proxy-cut", "nats-kill", "nats-stop", "service-shutdown":
+	case "proxy-delay", "proxy-cut", "proxy-bandwidth", "proxy-flap",
+		"nats-kill", "nats-stop", "max-payload", "service-shutdown",
+		"client-cancel", "client-restart", "client-shutdown":
 		return true
 	default:
 		return false
