@@ -357,6 +357,13 @@ func (r *Runner) setup(ctx context.Context) error {
 			"rules": []string{"action=delay,direction=s2c,frames=ready,delay=" + restartReadyDelay.String()},
 		})
 	}
+	if r.cfg.Scenario == cancelLossScenario {
+		rules := r.cancelLossRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "cancel-loss rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {

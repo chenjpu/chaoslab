@@ -77,6 +77,8 @@ func (r *Runner) scenarioKeepalive() (time.Duration, time.Duration, bool) {
 	switch r.cfg.Scenario {
 	case restartOpeningScenario:
 		return restartKeepaliveInterval, restartKeepaliveTimeout, true
+	case cancelLossScenario:
+		return cancelKeepaliveInterval, cancelKeepaliveTimeout, true
 	default:
 		return 0, 0, false
 	}

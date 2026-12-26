@@ -55,6 +55,7 @@ type callPlan struct {
 	Timeout               time.Duration
 	OpeningVariant        string
 	RestartVariant        string
+	CancelVariant         string
 	FlowVariant           string
 	LoopReceive           bool
 	ExpectNoHeader        bool
@@ -147,6 +148,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	}
 	if plan.RestartVariant != "" {
 		return r.invokeRestartOpening(ctx, method, plan)
+	}
+	if plan.CancelVariant != "" {
+		return r.invokeCancelLoss(ctx, method, plan)
 	}
 	if plan.FlowVariant != "" {
 		return r.invokeFlowVariant(ctx, method, plan)
