@@ -42,6 +42,7 @@
 | F-006 | bug（边界） | 中低 | `WithMaxCallDuration` 到期后一元 handler 迟到 `Send` 仍成功、过期后返回 nil 误报 `Unimplemented`；需 handler 超过上限仍发送或返回 nil，边界正确性问题。 |
 | F-007 | bug | 中低 | 一元 handler 设置 `CallInfo.ResponseHeader` 后返回错误时，调用方读到空的 `ResponseHeader`（同一响应的 trailer 正常）；默认配置、文档化用法可达，错误响应元数据静默丢失。 |
 | F-008 | bug | 中低 | 服务端一元/帧式 `Receive` 在请求 payload 为 0 字节时跳过 `codec.UnmarshalRead`：`Connect-Codec: json` 加空正文的异常请求绕过 codec 进入 handler 甚至返回成功，自定义 codec 也被跳过；需异常/原始对端或拒绝空输入的自定义 codec 才触发。 |
+| F-009 | bug | 中低 | 一元错误响应正文的 end-stream `metadata` trailer 被丢弃、正文解码错误被忽略：按 §7 在错误正文带 trailer 的对端调用方读到空 `ResponseTrailer`，非法 metadata 值被 header 状态掩盖而非 `InvalidArgument`；需第三方/异常对端触发。 |
 
 ## 新 finding 文档格式
 
