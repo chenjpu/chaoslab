@@ -26,7 +26,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("smoke defaults: %v", err)
 	}
-	if cfg.Duration != 20*time.Second || cfg.Workers != 6 || cfg.Services != 5 {
+	if cfg.Duration != 20*time.Second || cfg.Workers != 6 || cfg.Services != 5 ||
+		cfg.DrainWindow != 5*time.Second || cfg.ConnectionDrainWindow != 10*time.Second {
 		t.Fatalf("unexpected smoke defaults: %+v", cfg)
 	}
 	if len(cfg.FaultSet) == 0 {
@@ -109,6 +110,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"burst reserved", model.Config{Scenario: "burst"}},
 		{"unknown scenario", model.Config{Scenario: "nope"}},
 		{"short duration", model.Config{Scenario: "smoke", Duration: time.Second}},
+		{"short drain window", model.Config{Scenario: "smoke", DrainWindow: 10 * time.Millisecond}},
+		{"short connection drain window", model.Config{Scenario: "smoke", ConnectionDrainWindow: 10 * time.Millisecond}},
 		{"bad service count", model.Config{Scenario: "smoke", Services: 4}},
 		{"unknown fault", model.Config{Scenario: "smoke", FaultSet: []string{"proxy-delay", "meteor"}}},
 		{"invalid frame fault", model.Config{Scenario: "smoke", FrameFaults: []string{"action=drop,meteor=1"}}},

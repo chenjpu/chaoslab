@@ -74,7 +74,7 @@ func (r *Runner) executeOpeningCancel(ctx context.Context) error {
 	if err := r.runOpeningCancelLoad(ctx); err != nil {
 		return err
 	}
-	r.waitQuiescent(5 * time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.event("load", "phase-end", "opening-cancel targeted load drained", map[string]any{
 		"ledger_rows": r.ledgerRows.Load(),
 	})
@@ -88,7 +88,7 @@ func (r *Runner) executeOpeningCancel(ctx context.Context) error {
 		finalSide = state.side
 	}
 	r.runMicroChecks("final", finalSide)
-	r.waitQuiescent(time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
 	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
 		r.warn("artifact: metrics-late.json: " + err.Error())
@@ -140,6 +140,7 @@ func (r *Runner) runOpeningCancelLoad(ctx context.Context) error {
 					ExpectedCode:   expected,
 					Timeout:        r.cfg.CallTimeout,
 					OpeningVariant: variant,
+					ExpectCancel:   true,
 				}
 				r.executeCall(plan)
 				// A delayed ready frame is serialized on the shared client

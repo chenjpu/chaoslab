@@ -221,6 +221,23 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `cancel-loss --seed 1`（默认 8s/4 workers/5 services）：80 calls，4 变体各 20 次，均 `canceled` + `context canceled`，strict/lenient PASS，最终 metrics `Live=0`；`--seed 2`：80 calls PASS。
 - `go run -race ./cmd/chaos run --scenario restart-opening --seed 1 --duration 5s --workers 2 --services 5`：42 calls PASS；`go run -race ... cancel-loss --seed 1 --duration 5s --workers 2 --services 5`：26 calls PASS，无 data race。
 
+## ADR-CL-019 逐流排空、handler 退出与 cancel 交付断言（#13）
+
+**状态**：已采纳
+
+#13 需要在保持 strict/lenient 双口径的同时，把 `StreamStarted`/`StreamEnded` 配对、逐流排空、handler/ctx 退出与 cancel 发布/消费从聚合计数提升为可定位到 side/procedure/stream 的断言，并为连接丢失与非连接故障提供不同观察窗口。实现分布在 `internal/target/connectnats/metrics.go`、`handler_lifecycle.go`、`call.go`、`runner.go`、`run.go`、`internal/fault/proxy.go`、`internal/model/model.go` 与 `internal/oracle/oracle.go`。
+
+设计：
+- **逐流生命周期记录**：`MetricsRecorder` 为活动流保存 `side/procedure/stream_id/server/started_at/ready`，`MetricsSnapshot` 新增 `live_streams` 与结构化 `stream_issues`（`empty-stream-id`、`duplicate-start`、`duplicate-stream-id`、`end-without-start`）；`StreamEnded` 同时记录服务端终态码表供定向 cancel 断言查询。快照只携带活动流，结束后不保留全部历史，避免给最终堆基线增加常驻体积。
+- **排空窗口**：`model.Config` 增加 `DrainWindow`（默认 5s）与 `ConnectionDrainWindow`（默认 10s），CLI 增加 `--drain-window` / `--connection-drain-window`；`Runner.drainWindow()` 在本次运行存在 `proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload` 时选择连接丢失窗口，否则选择普通窗口。load 后、最终快照前及定向场景的 `waitQuiescent` 使用该窗口（无活动流时仍按原 150ms 静默提前返回）。oracle 对活动流逐条比较 `age_ms` 与所选窗口，超过期限的流以 `streams-not-drained` 给出 `side`/`procedure`/`stream_id`/`age_ms`/`window_ms`/`ready`/`server`；无结构化活动流明细的旧 fixture 保留原聚合计数回退。
+- **handler/ctx 退出**：`buildServer` 用 `observeHandler` 包装每个方法 handler；通过 `CallInfo` 读取 `X-Chaos-Call` 与 `ServerInfo.StreamID`，记录启动总数、退出总数与当前活动 handler（含开始时间、call ID、procedure、stream ID）。`Run` 在 teardown 的 `Shutdown` 前抓取快照，避免 teardown 主动取消掩盖泄漏；oracle 对每个仍活动的 handler 报 `handler-not-exited`（strict/lenient 同报，字段含 `side=server`/`call_id`/`procedure`/`stream_id`/`age_ms`）。
+- **cancel 发布/消费**：`Proxy` 永久记录每个 stream token 首次观测到的生命周期里程碑（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`），`Milestone`/`HasMilestone` 供 oracle 输入使用；`CallRecord` 记录 `stream_id` 与 `expect_cancel`。`CallRecord` 的 `StreamID` 从客户端 `CallInfo.TransportInfo.(*connectnats.ClientInfo)` 提取；`Runner` 对 `expect_cancel` 调用构造 `CancelCheck`（代理是否观察到 c2s cancel 里程碑、服务端 metrics 终态码）。oracle 在代理未观察到 cancel 时报 `cancel-not-published`，服务端流终态不是 `canceled`（deadline 调用的 `deadline_exceeded` 也接受）时报 `cancel-not-consumed`。`opening-cancel` 全部变体、`late-frame` 的 ready/headers 变体、`cancel-loss` 全部变体与 `restart-opening` 的显式停止变体启用 `ExpectCancel`；`conn-reset` 与 Count(2) 的 late msg/end 变体因合法结果为 keepalive/正常结束而保持不标记。
+- **兼容性**：`summary.json` 仅新增可选字段（`config.drain_window`、`config.connection_drain_window`、`handlers`、`metrics.*.live_streams`、`metrics.*.stream_issues`、`call.stream_id`、`call.expect_cancel`）；既有 oracle 规则名与 strict/lenient 语义不变，新增规则 `stream-pairing`、`handler-not-exited`、`cancel-not-published`、`cancel-not-consumed`。
+
+**证据**（Go 1.27.5，Windows）：
+- 新增/扩展单测：`internal/oracle/oracle_test.go` 的 `TestPerStreamDrainViolationIdentifiesStream`（逐流定位、普通/连接窗口边界）、`TestStreamPairingHandlerAndCancelFixtures`（配对、handler、cancel 发布/消费与 deadline 允许码）、`internal/target/connectnats/metrics_test.go` 的 `TestMetricsRecorderPerStreamLifecycle` 与 `TestHandlerTrackerReportsActiveHandlers`、`profiles_test.go` 的 drain 默认值与过短窗口拒绝。`go test -count=1 ./...`、`go vet ./...` 通过。
+- 定向场景短跑（`--seed 1 --duration 5s --services 5`）：`opening-cancel`（4 workers）strict/lenient PASS；`late-frame`（3 workers）PASS；`cancel-loss`（2 workers）PASS；`restart-opening`（2 workers）PASS。首次 `opening-cancel` 实跑发现 deadline 变体的服务端终态合法为 `deadline_exceeded`，已把该码纳入 `cancel-not-consumed` 的 deadline 允许集合后复跑通过。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

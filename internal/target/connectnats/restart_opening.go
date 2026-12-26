@@ -110,6 +110,7 @@ func (r *Runner) runRestartOpeningLoad(ctx context.Context) error {
 					ExpectedErrorContains: variant.expectedErrorContains,
 					Timeout:               r.cfg.CallTimeout,
 					RestartVariant:        variant.name,
+					ExpectCancel:          variant.expectedCode == "canceled",
 				}
 				r.executeCall(plan)
 				// Each call owns its connection, so delayed ready frames do not

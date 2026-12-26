@@ -99,7 +99,7 @@ func (r *Runner) executeLateFrame(ctx context.Context) error {
 	if err := r.runLateFrameLoad(ctx); err != nil {
 		return err
 	}
-	r.waitQuiescent(5 * time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.event("load", "phase-end", "late-frame targeted load drained", map[string]any{
 		"ledger_rows": r.ledgerRows.Load(),
 	})
@@ -113,7 +113,7 @@ func (r *Runner) executeLateFrame(ctx context.Context) error {
 		finalSide = state.side
 	}
 	r.runMicroChecks("final", finalSide)
-	r.waitQuiescent(time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
 	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
 		r.warn("artifact: metrics-late.json: " + err.Error())
@@ -165,6 +165,10 @@ func (r *Runner) runLateFrameLoad(ctx context.Context) error {
 					LoopReceive:     true,
 					ExpectNoHeader:  variant.expectNoHeader,
 					ExpectNoTrailer: variant.expectNoTrailer,
+					// The Count(2) variants can finish on the server before the
+					// delayed frame reaches the client, so their terminal code is
+					// legitimately "ok" rather than "canceled".
+					ExpectCancel: variant.serviceIdx <= 2,
 				}
 				r.executeCall(plan)
 				// Delayed frames are serialized per connection; pace workers so
