@@ -167,6 +167,22 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 本决策不改变两个仓库的代码、门禁或历史证据，只明确后续测试任务归属，避免重复建设。
 
+## ADR-CL-017 `credit-stall` 定向场景
+
+**状态**：已采纳
+
+#10 需要短时稳定命中 credit 丢弃/延迟。新增 scenario `credit-stall`（level 同名），默认 `duration=8s`、`workers=4`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。实现位于 `internal/target/connectnats/credit_stall.go`，共享的 `executeFlowScenario`/`withDedicatedClient` 位于 `flow_common.go`，复用初始/最终 micro discovery、早/晚 metrics、资源快照与 oracle；`run`/`list` 帮助同步更新。
+
+`credit-stall`（4 workers）：
+- 帧级规则：`client -> server` 的 `credit` 帧对 `/svc01/Count`、`/svc02/Count`、`/svc01/Echo` 丢弃；对 `/svc03/Count` 延迟 100ms。
+- 4 个变体轮转：`credit-drop-timeout`（server-stream 100 条、默认窗口 16，收到 16 条后超时，期望 `deadline_exceeded`）；`credit-ping-progress`（独立客户端 `WithKeepalive(80ms, 2s)`，独立 credit 帧被丢弃后由 ping 携带累计 consumed 恢复，32 条完成）；`credit-delay-progress`（100ms 延迟后 credit 到达，32 条完成）；`bidi-credit-drop`（独立客户端 `WithWindow(16)`，先批量发送 32 条请求再接收响应，响应侧 credit 以独立帧发出并被丢弃，服务端 16 条后阻塞，期望 `deadline_exceeded`）。批量发送避免 credit 随下一条请求 `msg` 帧 piggyback，确保规则命中的是独立 credit 帧。
+- 观测：`calls.jsonl` 记录各变体 `received_messages`/`outcome`/`error_code`；`credit-ping-progress` 在独立 credit 被丢弃下仍完成，只能经 ping 携带累计 credit 路径；`credit-delay-progress` 耗时体现 100ms 延迟；oracle 对成功调用校验完整消息数/摘要/metadata。
+
+**证据**（Go 1.27.5，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt -l .` 无输出；`go vet ./...`、`go test -count=1 ./...` 通过。
+- `credit-stall --seed 1`（默认 8s/4 workers/5 services）：78 calls，4 变体 20/19/19/20，strict/lenient PASS；`--seed 2`：78 calls PASS。
+- `go run -race ./cmd/chaos run --scenario credit-stall --seed 1 --duration 6s --workers 4 --services 5`：58 calls PASS。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

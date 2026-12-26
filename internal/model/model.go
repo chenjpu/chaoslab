@@ -28,6 +28,8 @@ const (
 	LevelOpeningCancel = "opening-cancel"
 	// LevelLateFrame is the targeted late-frame-after-terminal profile.
 	LevelLateFrame = "late-frame"
+	// LevelCreditStall is the targeted credit-loss/delay profile.
+	LevelCreditStall = "credit-stall"
 )
 
 // Call outcomes recorded in the ledger.

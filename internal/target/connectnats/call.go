@@ -53,6 +53,7 @@ type callPlan struct {
 	Recovery        bool
 	Timeout         time.Duration
 	OpeningVariant  string
+	FlowVariant     string
 	LoopReceive     bool
 	ExpectNoHeader  bool
 	ExpectNoTrailer bool
@@ -141,6 +142,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	method := &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
 	if plan.OpeningVariant != "" {
 		return r.invokeOpeningCancel(ctx, method, plan)
+	}
+	if plan.FlowVariant != "" {
+		return r.invokeFlowVariant(ctx, method, plan)
 	}
 	client := r.currentClient()
 	switch plan.Shape {

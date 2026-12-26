@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -58,11 +58,14 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `heavy` | 5m | 64–256 | 5–10 | payload 0–257 KiB 为主并夹杂 2% 的 1 MiB；流 10–200 条、payload ≤2 KiB |
 | `opening-cancel` | 10s | 8 | 5 | 定向 opening 握手取消：延迟 `server->client` 的 `ready`，循环覆盖阻塞 Receive/Send、Close、deadline、Transport.Close/Shutdown |
 | `late-frame` | 10s | 5 | 5 | 定向终态后迟到帧：按 procedure 延迟 `ready` / `headers` / `msg` / `end`，覆盖取消/Close 后迟到帧与元数据不可见性 |
+| `credit-stall` | 8s | 4 | 5 | 定向 credit 丢弃/延迟：窗口耗尽超时、ping 携带累计 credit 恢复、双向批量请求后 credit 阻塞 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
 `opening-cancel` 是定向场景：setup 通过帧级规则只延迟 `server -> client` 的 `ready` 50ms；worker 按 seed 轮转 8 种终止变体（`receive-ctx-cancel` / `receive-close` / `receive-deadline` / `send-ctx-cancel` / `send-close` / `send-deadline` / `transport-close` / `transport-shutdown`），`Receive` 变体走 server-stream 100 条消息的 `Count`，`Send` 变体走 client-stream `Collect` 的第二次 `Send`，Transport 变体为每次调用创建独立连接/Transport 后执行 `Close` 或 2s 限时 `Shutdown`。每个调用记录期望码（`canceled` / `deadline_exceeded`），oracle 校验错误码、服务端 cancel/流排空、metrics 生命周期、micro 发现与资源基线；worker 按 `2 × readyDelay × workers` 节流，避免共享连接上延迟的 `ready` 排队超过宽限期。该场景管理自己的故障注入，省略或传 `--faults none`，不能同时指定 `--faults` 或 `--frame-faults`。
+
+`credit-stall` 是定向场景：setup 以帧级规则丢弃 `client -> server` 的 `credit` 帧（`/svc01/Count`、`/svc02/Count`、`/svc01/Echo`），并把 `/svc03/Count` 的 `credit` 延迟 100ms。worker 轮转 4 种变体：`credit-drop-timeout`（server-stream 100 条消息、默认窗口 16，只收到 16 条后因 credit 被丢弃阻塞并以 `deadline_exceeded` 结束）、`credit-ping-progress`（独立客户端启用 80ms/2s keepalive，独立 credit 帧被丢弃后由 ping 携带累计 `Connect-Consumed` 恢复并完成 32 条）、`credit-delay-progress`（延迟的 credit 仍在 100ms 后到达并完成 32 条）、`bidi-credit-drop`（独立客户端 `WithWindow(16)`，先批量发送 32 条请求再接收响应；响应 credit 以独立 `credit` 帧发出并被丢弃，服务端在 16 条响应后阻塞，调用以 `deadline_exceeded` 结束）。该场景管理自己的故障注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
 拓扑由 seed 决定：每个服务都有 4 个基础 RPC 形态——`Ping`（unary）、`Collect`（client-stream）、`Count`（server-stream）、`Echo`（bidi）——并附加 `Fail`/`Panic`/`Slow`/`IgnoreCtx` 失败行为方法（`svc01` 始终包含全部四种，其它服务由 seed 选子集）。主 mount 启用 `WithMicroDiscovery` 并挂载全部服务；另外 1–2 个服务挂到非 micro 的 replica mount 上共享默认 queue group。最后一个服务的 discovery 身份覆盖 name/version/metadata。
 

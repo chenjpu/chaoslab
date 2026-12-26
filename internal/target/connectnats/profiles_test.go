@@ -79,6 +79,18 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("late-frame --faults none: %v", err)
 	}
 
+	cfg, err = ResolveConfig(model.Config{Scenario: "credit-stall", Seed: 1})
+	if err != nil {
+		t.Fatalf("credit-stall defaults: %v", err)
+	}
+	if cfg.Duration != 8*time.Second || cfg.Workers != 4 || cfg.Services != 5 ||
+		cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
+		t.Fatalf("unexpected credit-stall defaults: %+v", cfg)
+	}
+	if _, err = ResolveConfig(model.Config{Scenario: "credit-stall", Seed: 1, FaultSet: []string{}}); err != nil {
+		t.Fatalf("credit-stall --faults none: %v", err)
+	}
+
 	for _, tc := range []struct {
 		name string
 		cfg  model.Config
@@ -93,6 +105,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"opening-cancel extra frame faults", model.Config{Scenario: "opening-cancel", FrameFaults: []string{"action=drop"}}},
 		{"late-frame extra faults", model.Config{Scenario: "late-frame", FaultSet: []string{"proxy-delay"}}},
 		{"late-frame extra frame faults", model.Config{Scenario: "late-frame", FrameFaults: []string{"action=drop"}}},
+		{"credit-stall extra faults", model.Config{Scenario: "credit-stall", FaultSet: []string{"proxy-delay"}}},
+		{"credit-stall extra frame faults", model.Config{Scenario: "credit-stall", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)
