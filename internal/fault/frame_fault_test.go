@@ -174,6 +174,71 @@ func TestProxyFramePartialChunks(t *testing.T) {
 	}
 }
 
+func TestProxyFrameMutateRewritesHeadersAndPayload(t *testing.T) {
+	p, client, server := newFrameFaultRig(t)
+	input := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Seq", value: "1"},
+		{key: "X-Remove", value: "bye"},
+	}, "old")
+	want := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Seq", value: "7"},
+		{key: "X-Added", value: "yes"},
+	}, "new")
+	p.SetFrameFaults([]FrameFault{{
+		Action:         FrameMutate,
+		Direction:      ClientToServer,
+		Frames:         []string{"msg"},
+		SetHeaders:     map[string][]string{"Connect-Seq": {"7"}},
+		AppendHeaders:  map[string]string{"X-Added": "yes"},
+		RemoveHeaders:  []string{"X-Remove"},
+		ReplacePayload: true,
+		Payload:        []byte("new"),
+	}})
+	if _, err := client.Write(input); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	if got := readExact(t, server, len(want)); !bytes.Equal(got, want) {
+		t.Fatalf("mutated frame = %q, want %q", got, want)
+	}
+}
+
+func TestProxyPerStreamCountResetsForEachStream(t *testing.T) {
+	p, client, server := newFrameFaultRig(t)
+	firstA := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Stream", value: "stream-a"},
+	}, "a1")
+	firstB := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Stream", value: "stream-b"},
+	}, "b1")
+	secondA := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Stream", value: "stream-a"},
+	}, "a2")
+	secondB := buildFrame("HPUB", "test.subject", "", []headerField{
+		{key: "Connect-Frame", value: "msg"},
+		{key: "Connect-Stream", value: "stream-b"},
+	}, "b2")
+	p.SetFrameFaults([]FrameFault{{
+		Action:         FrameDrop,
+		Direction:      ClientToServer,
+		Frames:         []string{"msg"},
+		Count:          1,
+		PerStreamCount: true,
+	}})
+	wire := append(append(append(append([]byte(nil), firstA...), secondA...), firstB...), secondB...)
+	if _, err := client.Write(wire); err != nil {
+		t.Fatalf("write frames: %v", err)
+	}
+	want := append(append([]byte(nil), secondA...), secondB...)
+	if got := readExact(t, server, len(want)); !bytes.Equal(got, want) {
+		t.Fatalf("per-stream drop = %q, want %q", got, want)
+	}
+}
+
 func TestProxyFrameReorderSwapsWithNextUnit(t *testing.T) {
 	p, client, server := newFrameFaultRig(t)
 	ready := buildHPUBFrame("ready", "r")

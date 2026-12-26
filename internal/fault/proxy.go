@@ -17,6 +17,7 @@
 package fault
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -45,6 +46,7 @@ type Proxy struct {
 	jitter           time.Duration
 	rate             int64 // bytes per second per direction; zero is unlimited
 	frameRules       []frameRule
+	headerlessInfo   bool
 	milestoneHandler func(MilestoneEvent)
 	milestones       map[string]map[Milestone]time.Time
 	cut              bool
@@ -174,6 +176,10 @@ func (p *Proxy) SetFrameFaults(rules []FrameFault) {
 		rule.Procedures = append([]string(nil), rule.Procedures...)
 		rule.Methods = append([]string(nil), rule.Methods...)
 		rule.Streams = append([]string(nil), rule.Streams...)
+		rule.SetHeaders = copyHeaderValues(rule.SetHeaders)
+		rule.AppendHeaders = copyHeaderSingles(rule.AppendHeaders)
+		rule.RemoveHeaders = append([]string(nil), rule.RemoveHeaders...)
+		rule.Payload = append([]byte(nil), rule.Payload...)
 		remaining := int64(-1)
 		if rule.Count > 0 {
 			remaining = rule.Count
@@ -188,6 +194,21 @@ func (p *Proxy) ClearFrameFaults() {
 	p.mu.Lock()
 	p.frameRules = nil
 	p.mu.Unlock()
+}
+
+// SetHeaderlessInfo makes new client connections receive an INFO line whose
+// headers field is false. Existing connections keep the capability they
+// negotiated, so a scenario can create one header-less client on demand.
+func (p *Proxy) SetHeaderlessInfo(enabled bool) {
+	p.mu.Lock()
+	p.headerlessInfo = enabled
+	p.mu.Unlock()
+}
+
+func (p *Proxy) infoHeaderless() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.headerlessInfo
 }
 
 // SetMilestoneHandler installs an optional callback for lifecycle milestones
@@ -250,7 +271,7 @@ func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction, state *connSt
 	defer p.mu.Unlock()
 	for i := range p.frameRules {
 		rule := &p.frameRules[i]
-		if rule.remaining == 0 {
+		if !rule.fault.PerStreamCount && rule.remaining == 0 {
 			continue
 		}
 		if rule.fault.Direction != DirectionBoth && rule.fault.Direction != direction {
@@ -267,7 +288,19 @@ func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction, state *connSt
 		if rule.fault.ArmAt != "" && !state.hasMilestone(unit.stream, rule.fault.ArmAt) {
 			continue
 		}
-		if rule.remaining > 0 {
+		if rule.fault.PerStreamCount && rule.fault.Count > 0 {
+			if rule.streamRemaining == nil {
+				rule.streamRemaining = make(map[string]int64)
+			}
+			remaining, seen := rule.streamRemaining[unit.stream]
+			if !seen {
+				remaining = rule.fault.Count
+			}
+			if remaining <= 0 {
+				continue
+			}
+			rule.streamRemaining[unit.stream] = remaining - 1
+		} else if rule.remaining > 0 {
 			rule.remaining--
 		}
 		return rule.fault, true
@@ -466,6 +499,11 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction, state *connState) {
 	}
 
 	handleUnit := func(raw []byte, unit wireUnit) error {
+		if direction == ServerToClient && bytes.HasPrefix(raw, []byte("INFO ")) && p.infoHeaderless() {
+			if rewritten, err := rewriteInfoWithoutHeaders(raw); err == nil {
+				raw = rewritten
+			}
+		}
 		rule, matched := p.takeFrameFault(unit, direction, state)
 		if !matched {
 			if err := p.writeUnit(dst, raw, direction); err != nil {
@@ -501,6 +539,17 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction, state *connState) {
 				return net.ErrClosed
 			}
 			if err := p.writePartial(dst, raw, rule); err != nil {
+				return err
+			}
+		case FrameMutate:
+			mutated, err := mutateWireUnit(raw, rule)
+			if err != nil {
+				return err
+			}
+			if !p.wait(p.linkDelay(direction)) {
+				return net.ErrClosed
+			}
+			if err := p.writeRaw(dst, mutated); err != nil {
 				return err
 			}
 		default:

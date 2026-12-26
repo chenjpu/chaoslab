@@ -47,9 +47,11 @@ func ParseFrameFaultSpecs(input string) ([]string, error) {
 //	action=delay,direction=s2c,frames=ready,procedures=/svc01/Count,delay=75ms,arm_at=open
 //
 // Supported keys: direction (c2s|s2c|both, default both), action
-// (delay|drop|duplicate|reorder|partial), frames, procedures, methods, streams
-// (each a |-separated list), delay (Go duration), chunk (int), count (int), and
-// arm_at/arm (open|ready|first-msg|close-send|end|cancel).
+// (delay|drop|duplicate|reorder|partial|mutate), frames, procedures, methods,
+// streams (each a |-separated list), delay (Go duration), chunk (int), count
+// (int), arm_at/arm (open|ready|first-msg|close-send|end|cancel), and for
+// mutate: set_header/append_header (Name:Value pairs separated by |),
+// remove_header (a |-separated list), and payload (replacement literal).
 func ParseFrameFault(spec string) (FrameFault, error) {
 	rule := FrameFault{Direction: DirectionBoth}
 	seen := make(map[string]bool)
@@ -113,6 +115,29 @@ func ParseFrameFault(spec string) (FrameFault, error) {
 				return FrameFault{}, err
 			}
 			rule.ArmAt = milestone
+		case "set_header", "set_headers":
+			headers, err := parseHeaderValues(value)
+			if err != nil {
+				return FrameFault{}, err
+			}
+			rule.SetHeaders = headers
+		case "append_header", "append_headers":
+			headers, err := parseHeaderValues(value)
+			if err != nil {
+				return FrameFault{}, err
+			}
+			rule.AppendHeaders = make(map[string]string, len(headers))
+			for headerName, values := range headers {
+				if len(values) != 1 {
+					return FrameFault{}, fmt.Errorf("append_header %q needs exactly one value", headerName)
+				}
+				rule.AppendHeaders[headerName] = values[0]
+			}
+		case "remove_header", "remove_headers":
+			rule.RemoveHeaders = splitList(value)
+		case "payload":
+			rule.ReplacePayload = true
+			rule.Payload = []byte(value)
 		default:
 			return FrameFault{}, fmt.Errorf("unknown key %q", key)
 		}
@@ -120,7 +145,27 @@ func ParseFrameFault(spec string) (FrameFault, error) {
 	if !seen["action"] {
 		return FrameFault{}, fmt.Errorf("missing action")
 	}
+	if rule.Action == FrameMutate && len(rule.SetHeaders) == 0 && len(rule.AppendHeaders) == 0 &&
+		len(rule.RemoveHeaders) == 0 && !rule.ReplacePayload {
+		return FrameFault{}, fmt.Errorf("action=mutate needs set_header, append_header, remove_header, or payload")
+	}
 	return rule, nil
+}
+
+func parseHeaderValues(value string) (map[string][]string, error) {
+	headers := make(map[string][]string)
+	for _, pair := range splitList(value) {
+		name, headerValue, ok := strings.Cut(pair, ":")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("invalid header pair %q (want Name:Value)", pair)
+		}
+		headers[name] = append(headers[name], strings.TrimSpace(headerValue))
+	}
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("header list is empty")
+	}
+	return headers, nil
 }
 
 // MatchesEvent reports whether event is the milestone that arms this rule and
@@ -174,6 +219,8 @@ func parseFrameAction(value string) (FrameAction, error) {
 		return FrameReorder, nil
 	case "partial", "partial-chunk", "partial_chunk":
 		return FramePartial, nil
+	case "mutate":
+		return FrameMutate, nil
 	default:
 		return 0, fmt.Errorf("unknown action %q", value)
 	}
