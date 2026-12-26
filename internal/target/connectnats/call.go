@@ -40,19 +40,22 @@ import (
 // PayloadSeed and PayloadSizes inside invoke so large streams do not keep whole
 // request sets in memory.
 type callPlan struct {
-	ID             string
-	Phase          string
-	ServiceIdx     int
-	MethodIdx      int
-	Shape          string
-	Behavior       string
-	PayloadSeed    uint64
-	PayloadSizes   []int
-	StreamCount    int
-	ExpectedCode   string
-	Recovery       bool
-	Timeout        time.Duration
-	OpeningVariant string
+	ID              string
+	Phase           string
+	ServiceIdx      int
+	MethodIdx       int
+	Shape           string
+	Behavior        string
+	PayloadSeed     uint64
+	PayloadSizes    []int
+	StreamCount     int
+	ExpectedCode    string
+	Recovery        bool
+	Timeout         time.Duration
+	OpeningVariant  string
+	LoopReceive     bool
+	ExpectNoHeader  bool
+	ExpectNoTrailer bool
 }
 
 type invokeResult struct {
@@ -340,6 +343,8 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 		StartedAt:       started,
 		StartedUnixMS:   started.UnixMilli(),
 		ExpectedCode:    plan.ExpectedCode,
+		ExpectNoHeader:  plan.ExpectNoHeader,
+		ExpectNoTrailer: plan.ExpectNoTrailer,
 		StreamCount:     plan.StreamCount,
 		ExpectedMessage: expectedMessages(plan.Shape, plan.StreamCount),
 		Recovery:        plan.Recovery,

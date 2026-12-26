@@ -134,6 +134,25 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `opening-cancel --seed 1 --duration 10s --workers 8 --services 5`（默认）：104 calls，strict/lenient PASS；
 - `go run -race opening-cancel --seed 2 --duration 5s --workers 4 --services 5`：49 calls，strict/lenient PASS，无 data race。
 
+## ADR-CL-015 `late-frame` 定向场景
+
+**状态**：已采纳
+
+#9 需要稳定覆盖「本地终态后的迟到 `ready` / `headers` / `msg` / `end` 不影响调用结果与 `CallInfo`，且 `-race` 无竞争」。随机 heavy 只在取消与帧到达恰好交错时偶发命中；新增 scenario `late-frame`（level `late-frame`），默认 `duration=10s`、`workers=5`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。
+
+设计：
+- setup 按 procedure 安装帧延迟规则（`server -> client`、50ms）：`/svc01/Count` 与 `/svc02/Count` 延迟 `ready`，`/svc03/Count` 延迟 `headers`，`/svc04/Count` 延迟 `msg`，`/svc05/Count` 延迟 `end`；每次运行用 5 个服务的 `Count` 方法，互不干扰。
+- `handlers.go` 的 server-stream `Count` 在首条响应前显式调用 `stream.SendHeaders()`，使 `headers` 成为独立帧。此前 headers 随首个 `msg` 帧 piggyback，延迟 `headers` 规则无法命中，且 msg/end 变体因单次 `Receive` 提前返回而误报 expected-error-but-succeeded；该实现已在 #9 中修正。
+- 5 种变体循环：`late-ready-cancel`（svc01，cancel）、`late-ready-close`（svc02，`Close()`）、`late-headers-cancel`（svc03）、`late-msg-cancel`（svc04，2 条消息）、`late-end-cancel`（svc05，2 条消息）；均以 `LoopReceive` 持续 `Receive` 到错误，5ms 后 cancel/Close，使目标帧在终态后到达；期望码均为 `canceled`。
+- worker 每次调用后节流 `2 × 50ms × workers`（约 10 calls/s），避免延迟帧在共享连接上排队超出 grace。
+- `model.CallRecord`/`callPlan` 增加 `ExpectNoHeader`、`ExpectNoTrailer`；oracle 在 strict 与 lenient 都检查 `late-response-header-visible` 与 `late-response-trailer-visible`。各变体按需设置标记：ready/headers 变体要求 header/trailer 都不可见，msg/end 变体要求 trailer 不可见（其 header 可能在取消前已由正常 headers 帧到达）。
+- `executeLateFrame` 与 `opening-cancel` 类似：只跑初始/最终 micro discovery、早/晚 metrics 与定向 load；call ID 含变体与 worker/序号；`report.md`/reproduce 复用现有结构。
+
+**证据**：`profiles_test.go` 覆盖 late-frame 默认值与拒绝额外故障；`oracle_test.go` 的 `TestLateMetadataExpectationViolations` 覆盖两条迟到元数据违规；实跑（Go 1.27.5）：
+- `late-frame --seed 1 --duration 5s --workers 5 --services 5`：50 calls，5 变体各 10 次，strict/lenient PASS，metrics live=0；
+- `late-frame --seed 1 --duration 10s --workers 5`（默认）：100 calls，strict/lenient PASS；
+- `go run -race late-frame --seed 2 --duration 5s --workers 3 --services 5`：51 calls，strict/lenient PASS，无 data race。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

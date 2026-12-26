@@ -156,6 +156,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == openingCancelScenario {
 		return r.executeOpeningCancel(ctx)
 	}
+	if r.cfg.Scenario == lateFrameScenario {
+		return r.executeLateFrame(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)
