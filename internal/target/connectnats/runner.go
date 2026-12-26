@@ -332,6 +332,20 @@ func (r *Runner) setup(ctx context.Context) error {
 			"rules": descriptions,
 		})
 	}
+	if r.cfg.Scenario == creditStallScenario {
+		rules := r.creditStallRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "credit-stall rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
+	if r.cfg.Scenario == slowConsumerScenario {
+		rules := r.slowConsumerRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "slow-consumer rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {
@@ -471,6 +485,25 @@ func (r *Runner) currentClient() *connect.Client {
 	r.clientMu.RLock()
 	defer r.clientMu.RUnlock()
 	return r.client
+}
+
+func describeFlowRules(rules []fault.FrameFault) []string {
+	out := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		action := "drop"
+		if rule.Action == fault.FrameDelay {
+			action = "delay"
+		}
+		description := fmt.Sprintf(
+			"action=%s,direction=%s,frames=%s,procedures=%s",
+			action, rule.Direction, strings.Join(rule.Frames, "|"), strings.Join(rule.Procedures, "|"),
+		)
+		if rule.Delay > 0 {
+			description += ",delay=" + rule.Delay.String()
+		}
+		out = append(out, description)
+	}
+	return out
 }
 
 func (r *Runner) writeNatsConf(name string, maxPayload int) (string, error) {

@@ -40,22 +40,24 @@ import (
 // PayloadSeed and PayloadSizes inside invoke so large streams do not keep whole
 // request sets in memory.
 type callPlan struct {
-	ID              string
-	Phase           string
-	ServiceIdx      int
-	MethodIdx       int
-	Shape           string
-	Behavior        string
-	PayloadSeed     uint64
-	PayloadSizes    []int
-	StreamCount     int
-	ExpectedCode    string
-	Recovery        bool
-	Timeout         time.Duration
-	OpeningVariant  string
-	LoopReceive     bool
-	ExpectNoHeader  bool
-	ExpectNoTrailer bool
+	ID                    string
+	Phase                 string
+	ServiceIdx            int
+	MethodIdx             int
+	Shape                 string
+	Behavior              string
+	PayloadSeed           uint64
+	PayloadSizes          []int
+	StreamCount           int
+	ExpectedCode          string
+	ExpectedErrorContains string
+	Recovery              bool
+	Timeout               time.Duration
+	OpeningVariant        string
+	FlowVariant           string
+	LoopReceive           bool
+	ExpectNoHeader        bool
+	ExpectNoTrailer       bool
 }
 
 type invokeResult struct {
@@ -141,6 +143,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	method := &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
 	if plan.OpeningVariant != "" {
 		return r.invokeOpeningCancel(ctx, method, plan)
+	}
+	if plan.FlowVariant != "" {
+		return r.invokeFlowVariant(ctx, method, plan)
 	}
 	client := r.currentClient()
 	switch plan.Shape {
@@ -332,23 +337,24 @@ func invokeBidi(ctx context.Context, client *connect.Client, plan callPlan, meth
 func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 	started := time.Now().UTC()
 	rec := model.CallRecord{
-		ID:              plan.ID,
-		Seed:            r.cfg.Seed,
-		Phase:           plan.Phase,
-		Service:         r.topo.Services[plan.ServiceIdx].Token,
-		Procedure:       r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Spec.Procedure,
-		Method:          r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Name,
-		Shape:           plan.Shape,
-		Behavior:        plan.Behavior,
-		StartedAt:       started,
-		StartedUnixMS:   started.UnixMilli(),
-		ExpectedCode:    plan.ExpectedCode,
-		ExpectNoHeader:  plan.ExpectNoHeader,
-		ExpectNoTrailer: plan.ExpectNoTrailer,
-		StreamCount:     plan.StreamCount,
-		ExpectedMessage: expectedMessages(plan.Shape, plan.StreamCount),
-		Recovery:        plan.Recovery,
-		FaultsAtStart:   r.activeFaultKinds(),
+		ID:                    plan.ID,
+		Seed:                  r.cfg.Seed,
+		Phase:                 plan.Phase,
+		Service:               r.topo.Services[plan.ServiceIdx].Token,
+		Procedure:             r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Spec.Procedure,
+		Method:                r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Name,
+		Shape:                 plan.Shape,
+		Behavior:              plan.Behavior,
+		StartedAt:             started,
+		StartedUnixMS:         started.UnixMilli(),
+		ExpectedCode:          plan.ExpectedCode,
+		ExpectedErrorContains: plan.ExpectedErrorContains,
+		ExpectNoHeader:        plan.ExpectNoHeader,
+		ExpectNoTrailer:       plan.ExpectNoTrailer,
+		StreamCount:           plan.StreamCount,
+		ExpectedMessage:       expectedMessages(plan.Shape, plan.StreamCount),
+		Recovery:              plan.Recovery,
+		FaultsAtStart:         r.activeFaultKinds(),
 	}
 	finish := func() {
 		ended := time.Now().UTC()

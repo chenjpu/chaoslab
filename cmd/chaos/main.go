@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -56,8 +56,8 @@ Faults:
   nats-kill, nats-stop, max-payload, service-shutdown,
   client-cancel, client-restart, client-shutdown
 
-Targeted scenarios opening-cancel and late-frame manage their own protocol-frame
-faults and reject --faults / --frame-faults overrides.
+Targeted scenarios opening-cancel, late-frame, credit-stall, and slow-consumer
+manage their own protocol-frame faults and reject --faults / --frame-faults overrides.
 
 A missing bin/nats-server(.exe) is an error; set CHAOS_NATS_SERVER to use another binary.
 `
@@ -89,6 +89,8 @@ func list() {
 	fmt.Println("  heavy   default 5m, 64-256 workers, 5-10 services, larger payloads and streams, all faults")
 	fmt.Println("  opening-cancel targeted opening-handshake cancellations; default 10s, 8 workers, 5 services")
 	fmt.Println("  late-frame targeted late ready/headers/msg/end after terminal; default 10s, 5 workers, 5 services")
+	fmt.Println("  credit-stall targeted dropped/delayed credit flow-control scenarios; default 8s, 4 workers, 5 services")
+	fmt.Println("  slow-consumer targeted stream queue overflow and pool drop isolation; default 8s, 2 workers, 5 services")
 	fmt.Println("  burst   reserved (not implemented in this slice)")
 	fmt.Println()
 	fmt.Println("Faults:")

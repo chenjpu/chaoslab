@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -58,11 +58,17 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `heavy` | 5m | 64–256 | 5–10 | payload 0–257 KiB 为主并夹杂 2% 的 1 MiB；流 10–200 条、payload ≤2 KiB |
 | `opening-cancel` | 10s | 8 | 5 | 定向 opening 握手取消：延迟 `server->client` 的 `ready`，循环覆盖阻塞 Receive/Send、Close、deadline、Transport.Close/Shutdown |
 | `late-frame` | 10s | 5 | 5 | 定向终态后迟到帧：按 procedure 延迟 `ready` / `headers` / `msg` / `end`，覆盖取消/Close 后迟到帧与元数据不可见性 |
+| `credit-stall` | 8s | 4 | 5 | 定向 credit 丢弃/延迟：窗口耗尽超时、ping 携带累计 credit 恢复、双向批量请求后 credit 阻塞 |
+| `slow-consumer` | 8s | 2 | 5 | 定向慢消费者：单流队列溢出与共享响应池丢弃，校验爆炸半径、恢复调用与资源归零 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
 `opening-cancel` 是定向场景：setup 通过帧级规则只延迟 `server -> client` 的 `ready` 50ms；worker 按 seed 轮转 8 种终止变体（`receive-ctx-cancel` / `receive-close` / `receive-deadline` / `send-ctx-cancel` / `send-close` / `send-deadline` / `transport-close` / `transport-shutdown`），`Receive` 变体走 server-stream 100 条消息的 `Count`，`Send` 变体走 client-stream `Collect` 的第二次 `Send`，Transport 变体为每次调用创建独立连接/Transport 后执行 `Close` 或 2s 限时 `Shutdown`。每个调用记录期望码（`canceled` / `deadline_exceeded`），oracle 校验错误码、服务端 cancel/流排空、metrics 生命周期、micro 发现与资源基线；worker 按 `2 × readyDelay × workers` 节流，避免共享连接上延迟的 `ready` 排队超过宽限期。该场景管理自己的故障注入，省略或传 `--faults none`，不能同时指定 `--faults` 或 `--frame-faults`。
+
+`credit-stall` 是定向场景：setup 以帧级规则丢弃 `client -> server` 的 `credit` 帧（`/svc01/Count`、`/svc02/Count`、`/svc01/Echo`），并把 `/svc03/Count` 的 `credit` 延迟 100ms。worker 轮转 4 种变体：`credit-drop-timeout`（server-stream 100 条消息、默认窗口 16，只收到 16 条后因 credit 被丢弃阻塞并以 `deadline_exceeded` 结束）、`credit-ping-progress`（独立客户端启用 80ms/2s keepalive，独立 credit 帧被丢弃后由 ping 携带累计 `Connect-Consumed` 恢复并完成 32 条）、`credit-delay-progress`（延迟的 credit 仍在 100ms 后到达并完成 32 条）、`bidi-credit-drop`（独立客户端 `WithWindow(16)`，先批量发送 32 条请求再接收响应；响应 credit 以独立 `credit` 帧发出并被丢弃，服务端在 16 条响应后阻塞，调用以 `deadline_exceeded` 结束）。该场景管理自己的故障注入，拒绝非空 `--faults` 与 `--frame-faults`。
+
+`slow-consumer` 是定向场景：运行期间把进程 `GOMAXPROCS` 临时设为 1（结束后恢复），放大 NATS 读协程、池 demux 与流 reader 之间的调度窗口；setup 只把 `/svc04/Count`、`/svc05/Count` 的 `server -> client` `ready` 延迟 100ms。两种变体都使用独立 NATS 连接/Transport（`WithWindow(0)` + `WithStreamMaxBytes(64 MiB)` + `WithReadBuffer(1)`，单流队列 1+8 槽，共享响应池最小 256 槽），在同一 Transport 上验证隔离：`stream-queue-overflow` 发送 200 条消息（低于池容量 256），只让目标流队列溢出并以 `data_loss` + `response queue overflowed` 失败，同时并发启动的新上下文控制流必须成功；`pool-drop-isolation` 发送 3000 条消息（高于池容量 256），填满共享响应池并以 `data_loss` + `response inbox pool dropped N messages` 失败，同 Transport 上先建立并空闲等待的 sibling bidi 流也必须被同一 `response inbox pool dropped` 中止（爆炸半径），静默 250ms 后同一 Transport 上的新调用必须成功（池不关闭且新调用可继续）；worker 随后在主客户端的 `/svc01/Count` 控制调用验证其他 Transport 不受影响。`calls.jsonl` 的错误消息区分单流溢出与池丢弃，`events.jsonl` 记录 `setup/scheduler`、`setup/frame-faults`、每次校验的 `load/flow-check` 与独立客户端上报的 `load/nats-error`。该场景同样拒绝非空 `--faults` 与 `--frame-faults`。
 
 拓扑由 seed 决定：每个服务都有 4 个基础 RPC 形态——`Ping`（unary）、`Collect`（client-stream）、`Count`（server-stream）、`Echo`（bidi）——并附加 `Fail`/`Panic`/`Slow`/`IgnoreCtx` 失败行为方法（`svc01` 始终包含全部四种，其它服务由 seed 选子集）。主 mount 启用 `WithMicroDiscovery` 并挂载全部服务；另外 1–2 个服务挂到非 micro 的 replica mount 上共享默认 queue group。最后一个服务的 discovery 身份覆盖 name/version/metadata。
 
@@ -92,7 +98,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 代理还提供帧级故障 API 与 `--frame-faults` CLI 规则：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream` 与 `Connect-Request-Subject`，并跨帧关联 stream token → procedure/method；可按方向、帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）、procedure、method 与 stream 过滤。动作支持 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`；可配置 `Delay`、`ChunkSize`、`Count`，以及 `ArmAt`（在 `open`/`ready`/`first-msg`/`close-send`/`end`/`cancel` 里程碑被同 stream 观察到后才启用规则）；`SetMilestoneHandler` 可订阅里程碑事件，启用 `arm_at` 时 Runner 只把命中规则的里程碑写入 `events.jsonl`。非 NATS 流量与未完成控制行按透传处理。示例：`--frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open; direction=c2s,action=drop,frames=cancel,methods=Echo,count=1'`。
 
-尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
+尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
 ## Oracle 双判定
 
@@ -141,6 +147,16 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 ## 已知 finding
 
 - [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
+
+## 与 trustlab 的分工
+
+`trustlab` 与 `chaoslab` 都会接触到集群、终止和协议边界，但职责不同：
+
+- **`trustlab`**：发布证据与门禁框架。固定 claim → gate → mutation → 源码/脚本/日志锚点与可复现 manifest；默认规格覆盖单元/集成 `-race`、协议/安全/状态不变量等，nightly 已包含 3 节点集群（含 `max_subscriptions=64`、5000 跨节点调用与 512 在飞）、repeat、`fuzz`、构建 `repro` 与 `netem`（100ms 延迟、1% 丢包）。`trustlab repro` 指构建可复现，不是 bug 复现。
+- **`chaoslab`**：运行期混沌发现工具。用真实 NATS 进程、代理/客户端故障、随机负载、帧级注入与双 oracle 找未知问题，产出 finding、调用账本、metrics、资源快照；`artifacts/` 不作为 release 证据，`repro/<finding>/` 是 bug 最小复现。
+- **回流关系**：chaoslab 找到的问题应沉淀为 `connectnats-go` 确定性测试，并按需要补入 `trustlab` gate/mutation；trustlab 作为发布门禁和最终证据来源。
+- **避免重复**：trustlab nightly 已覆盖的基线 3 节点集群/固定 netem 不要求在 chaoslab 重写；chaoslab 的集群/网络任务聚焦 trustlab 未覆盖的运行中故障注入（route 分区、断链、复合故障、帧级故障、长时 soak、真实跨主机 WAN/leaf/gateway），可复用 `trustlab/scripts/cluster-gate.sh` / `netem-inner.sh` 的拓扑与配置。
+- **定向场景与单测**：`opening-cancel` / `late-frame` 等场景用于高密度随机/协议异常运行时验证，不替代 `connectnats-go` 的确定性单测与 trustlab 变异验证。
 
 ## 确定性
 
