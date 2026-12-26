@@ -22,6 +22,7 @@ package optionmatrix
 import (
 	"context"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,6 +178,71 @@ func (c namedCodec) Name() string { return c.name }
 // TestNonTokenCodecNameRejected covers F-005: a codec named with CR/LF passes
 // construction, nats.go sanitizes the header to spaces, and every call fails
 // with Unimplemented for an unknown codec.
+// TestUnaryMaxCallDurationRejectsLateSend covers F-006: a unary handler that
+// ignores its context past WithMaxCallDuration must not publish a late success.
+// The caller must get DeadlineExceeded at the server cap while the handler is
+// still blocked, and the later Send must return an error.
+func TestUnaryMaxCallDurationRejectsLateSend(t *testing.T) {
+	requireRepro(t)
+	url := startNATS(t)
+	serviceConn := connectNATS(t, url)
+	clientConn := connectNATS(t, url)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	handlerSend := make(chan error, 1)
+	spec := connect.Spec{Procedure: "/svc/X/Ping", StreamType: connect.StreamTypeUnary}
+	rpc := connect.NewServer()
+	rpc.Register(connect.Method{
+		Spec: spec,
+		Handler: func(_ context.Context, _ connect.Spec, stream connect.ServerStream) error {
+			<-release
+			err := stream.Send(&wrapperspb.StringValue{Value: "late"})
+			handlerSend <- err
+			return err
+		},
+	})
+	service, err := connectnats.Mount(serviceConn, rpc, connectnats.WithMaxCallDuration(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { shutdownService(t, service) })
+	transport, err := connectnats.NewTransport(clientConn)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(func() { _ = transport.Close() })
+	client := connect.NewClient(transport)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		var res wrapperspb.StringValue
+		result <- client.CallUnary(ctx, spec, &wrapperspb.StringValue{Value: "x"}, &res)
+	}()
+	select {
+	case err := <-result:
+		if connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+			t.Fatalf("CallUnary at server cap = %v, want deadline_exceeded", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		unblock()
+		t.Fatal("unary call did not end at WithMaxCallDuration")
+	}
+	unblock()
+	select {
+	case err := <-handlerSend:
+		if err == nil {
+			t.Fatal("Send succeeded after WithMaxCallDuration expired")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not return after release")
+	}
+}
+
 func TestNonTokenCodecNameRejected(t *testing.T) {
 	requireRepro(t)
 	url := startNATS(t)
