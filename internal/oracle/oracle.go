@@ -40,6 +40,8 @@ const (
 
 var strictFaultCodes = map[string]map[string]bool{
 	"proxy-delay":      {"deadline_exceeded": true, "unavailable": true},
+	"proxy-delay-c2s":  {"deadline_exceeded": true, "unavailable": true},
+	"proxy-delay-s2c":  {"deadline_exceeded": true, "unavailable": true},
 	"proxy-cut":        {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
 	"proxy-bandwidth":  {"deadline_exceeded": true, "unavailable": true},
 	"proxy-flap":       {"unavailable": true, "deadline_exceeded": true, "data_loss": true},

@@ -63,11 +63,13 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 ## 当前故障
 
-当前仅覆盖本地环境（单 NATS 进程 + loopback TCP 代理），默认 light/heavy 使用全部 11 个故障：
+当前仅覆盖本地环境（单 NATS 进程 + loopback TCP 代理），默认 light/heavy 使用全部 13 个故障：
 
 | 故障 | 注入方式 |
 | --- | --- |
-| `proxy-delay` | 代理上设置 75ms 单向延迟 + 最多 50ms 的 seed 抖动，结束后恢复链路 |
+| `proxy-delay` | 代理上设置双向 75ms 单向延迟 + 最多 50ms 的 seed 抖动，结束后恢复链路 |
+| `proxy-delay-c2s` | 仅 `client -> server` 方向 75ms 延迟 + 最多 50ms 的 seed 抖动；`server -> client` 保持无延迟 |
+| `proxy-delay-s2c` | 仅 `server -> client` 方向 75ms 延迟 + 最多 50ms 的 seed 抖动；`client -> server` 保持无延迟 |
 | `proxy-cut` | 代理关闭现有连接并拒绝新连接，结束后恢复；覆盖断链重连 |
 | `proxy-bandwidth` | 代理限速 64 KiB/s（每个方向），结束后恢复链路 |
 | `proxy-flap` | 代理按 140ms 断链 / 160ms 恢复循环抖动，结束后恢复链路 |
@@ -99,7 +101,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 两套判定的差异：
 
 - **strict**：错误码必须落在与该调用生命周期重叠的具体故障窗口所允许的集合内，且故障结束后的宽限期为 1s。
-  - `proxy-delay` / `proxy-bandwidth`：`deadline_exceeded`、`unavailable`
+  - `proxy-delay` / `proxy-delay-c2s` / `proxy-delay-s2c` / `proxy-bandwidth`：`deadline_exceeded`、`unavailable`
   - `proxy-cut` / `proxy-flap` / `nats-kill` / `nats-stop`：`unavailable`、`deadline_exceeded`、`data_loss`
   - `max-payload`：`resource_exhausted`、`unavailable`、`deadline_exceeded`、`data_loss`
   - `service-shutdown`：`unavailable`、`deadline_exceeded`、`canceled`

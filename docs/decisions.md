@@ -81,9 +81,17 @@ heavy profile 包含 1 MiB 的 unary payload。NATS 默认 `max_payload` 为 1,0
 
 `chaoslab` 公开托管在 `https://github.com/chenjpu/chaoslab`。ADR-CL-001 中“只在本地 `git init`，不创建远端”的本地开发阶段约束在公开发布后由本条目更新：`origin` 指向公开仓库，`main` 为默认分支；`bin/`、`artifacts/` 与本地运行产物继续由 `.gitignore` 排除，不进入公开历史。公开仓库只包含 harness 源码、测试、finding 报告、文档与设计决策；发布前检查工作区与历史中不包含本机绝对路径、用户名、凭据、令牌或内部地址，`go.mod` 中的 `replace` 保持指向同级 `../connectnats-go` 以维持独立仓库边界。
 
+## ADR-CL-011 方向性延迟故障与代理按方向延迟
+
+**状态**：已采纳
+
+在本地代理上增加方向性延迟能力，用于命中 opening 握手等单向时间窗（`client -> server` 的 `open`/数据帧或 `server -> client` 的 `ready`/响应帧）。`fault.Proxy` 新增 `SetDirectionalLatency(clientToServer, serverToClient)`；`SetLatency(d)` 等价于双向 `d`，`ResetLink()` 同时清除两个方向；零延迟方向不附加 `SetJitter` 的抖动。代理在 `pipe` 中标记 `ClientToServer`/`ServerToClient` 方向。
+
+新增故障 `proxy-delay-c2s` 与 `proxy-delay-s2c`（75ms 基准延迟 + 最多 50ms seeded 抖动，仅作用所选方向），加入 `model.FaultSetAll` 使默认 light/heavy 故障数由 11 增至 13；strict oracle 对两者沿用 `proxy-delay` 的允许错误码（`deadline_exceeded`、`unavailable`）。单测覆盖方向隔离与 `ResetLink`，配置测试覆盖故障目录，oracle 测试覆盖新故障码集合。该条为 ADR-CL-009 的增量扩展，不修改历史条目。
+
 ## 已知限制
 
-- 当前实现单 NATS 实例与 11 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
+- 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

@@ -187,6 +187,8 @@ type MicroCheck struct {
 // FaultSetAll is the default local fault catalogue for load runs.
 var FaultSetAll = []string{
 	"proxy-delay",
+	"proxy-delay-c2s",
+	"proxy-delay-s2c",
 	"proxy-cut",
 	"proxy-bandwidth",
 	"proxy-flap",
