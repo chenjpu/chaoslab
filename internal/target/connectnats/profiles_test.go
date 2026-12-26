@@ -83,19 +83,21 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		workers  int
+		services int
 		duration time.Duration
 	}{
-		{name: "credit-stall", workers: 4, duration: 8 * time.Second},
-		{name: "slow-consumer", workers: 2, duration: 8 * time.Second},
-		{name: "restart-opening", workers: 4, duration: 10 * time.Second},
-		{name: "cancel-loss", workers: 4, duration: 8 * time.Second},
-		{name: "callback-panic", workers: 2, duration: 10 * time.Second},
+		{name: "credit-stall", workers: 4, services: 5, duration: 8 * time.Second},
+		{name: "slow-consumer", workers: 2, services: 5, duration: 8 * time.Second},
+		{name: "restart-opening", workers: 4, services: 5, duration: 10 * time.Second},
+		{name: "cancel-loss", workers: 4, services: 5, duration: 8 * time.Second},
+		{name: "callback-panic", workers: 2, services: 5, duration: 10 * time.Second},
+		{name: "protocol-adversarial", workers: 2, services: 8, duration: 10 * time.Second},
 	} {
 		cfg, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1})
 		if err != nil {
 			t.Fatalf("%s defaults: %v", tc.name, err)
 		}
-		if cfg.Duration != tc.duration || cfg.Workers != tc.workers || cfg.Services != 5 ||
+		if cfg.Duration != tc.duration || cfg.Workers != tc.workers || cfg.Services != tc.services ||
 			cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
 			t.Fatalf("unexpected %s defaults: %+v", tc.name, cfg)
 		}
@@ -130,6 +132,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"cancel-loss extra frame faults", model.Config{Scenario: "cancel-loss", FrameFaults: []string{"action=drop"}}},
 		{"callback-panic extra faults", model.Config{Scenario: "callback-panic", FaultSet: []string{"proxy-delay"}}},
 		{"callback-panic extra frame faults", model.Config{Scenario: "callback-panic", FrameFaults: []string{"action=drop"}}},
+		{"protocol-adversarial extra faults", model.Config{Scenario: "protocol-adversarial", FaultSet: []string{"proxy-delay"}}},
+		{"protocol-adversarial extra frame faults", model.Config{Scenario: "protocol-adversarial", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

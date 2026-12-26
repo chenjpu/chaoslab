@@ -285,9 +285,21 @@ func (r *Runner) setup(ctx context.Context) error {
 	// Payload profiles include ~1 MiB messages; the NATS default 1 MB limit is
 	// below the framed on-wire size, so the baseline server allows 8 MiB. A
 	// max_payload degradation fault restarts it with a lower cap.
-	confPath, err := r.writeNatsConf("nats.conf", baselineMaxPayload)
+	serverMaxPayload := baselineMaxPayload
+	if r.cfg.Scenario == protocolAdversarialScenario {
+		// A small cap lets one oversized reject message trip ErrMaxPayload and
+		// exercise the server's code-only end-frame downgrade without restarting
+		// the broker during the run.
+		serverMaxPayload = protocolAdversarialMaxPayload
+	}
+	confPath, err := r.writeNatsConf("nats.conf", serverMaxPayload)
 	if err != nil {
 		return err
+	}
+	if serverMaxPayload != baselineMaxPayload {
+		r.event("setup", "nats-max-payload", "reduced nats-server max_payload for protocol-adversarial", map[string]any{
+			"max_payload": serverMaxPayload,
+		})
 	}
 	r.natsBaseConf = confPath
 	proc, err := fault.StartNats(bin, "127.0.0.1", 0, logPath, "-c", confPath)
@@ -364,6 +376,13 @@ func (r *Runner) setup(ctx context.Context) error {
 		rules := r.cancelLossRules()
 		proxy.SetFrameFaults(rules)
 		r.event("setup", "frame-faults", "cancel-loss rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
+	if r.cfg.Scenario == protocolAdversarialScenario {
+		rules := r.protocolAdversarialRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "protocol-adversarial rules installed", map[string]any{
 			"rules": describeFlowRules(rules),
 		})
 	}
@@ -520,8 +539,17 @@ func describeFlowRules(rules []fault.FrameFault) []string {
 	out := make([]string, 0, len(rules))
 	for _, rule := range rules {
 		action := "drop"
-		if rule.Action == fault.FrameDelay {
+		switch rule.Action {
+		case fault.FrameDelay:
 			action = "delay"
+		case fault.FrameDuplicate:
+			action = "duplicate"
+		case fault.FrameReorder:
+			action = "reorder"
+		case fault.FramePartial:
+			action = "partial"
+		case fault.FrameMutate:
+			action = "mutate"
 		}
 		description := fmt.Sprintf(
 			"action=%s,direction=%s,frames=%s,procedures=%s",
@@ -529,6 +557,9 @@ func describeFlowRules(rules []fault.FrameFault) []string {
 		)
 		if rule.Delay > 0 {
 			description += ",delay=" + rule.Delay.String()
+		}
+		if rule.Count > 0 {
+			description += fmt.Sprintf(",count=%d", rule.Count)
 		}
 		out = append(out, description)
 	}
