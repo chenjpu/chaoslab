@@ -39,21 +39,22 @@ type Proxy struct {
 	done     chan struct{}
 	wg       sync.WaitGroup
 
-	mu        sync.Mutex
-	delayC2S  time.Duration // client -> upstream server
-	delayS2C  time.Duration // upstream server -> client
-	jitter    time.Duration
-	rate      int64 // bytes per second per direction; zero is unlimited
-	cut       bool
-	closed    bool
-	conns     map[net.Conn]struct{}
-	rand      *rng.RNG
-	accepts   int64
-	cuts      int64
-	rejected  int64
-	bytes     int64
-	active    int64
-	dialFails int64
+	mu         sync.Mutex
+	delayC2S   time.Duration // client -> upstream server
+	delayS2C   time.Duration // upstream server -> client
+	jitter     time.Duration
+	rate       int64 // bytes per second per direction; zero is unlimited
+	frameRules []frameRule
+	cut        bool
+	closed     bool
+	conns      map[net.Conn]struct{}
+	rand       *rng.RNG
+	accepts    int64
+	cuts       int64
+	rejected   int64
+	bytes      int64
+	active     int64
+	dialFails  int64
 }
 
 // Direction identifies one half of a proxied TCP connection.
@@ -64,6 +65,8 @@ const (
 	ClientToServer Direction = iota
 	// ServerToClient is traffic from the NATS server back to the proxied client.
 	ServerToClient
+	// DirectionBoth matches either direction in a FrameFault rule.
+	DirectionBoth
 )
 
 // NewProxy starts a proxy in front of targetURL and returns once it accepts.
@@ -141,6 +144,79 @@ func (p *Proxy) ResetLink() {
 	p.jitter = 0
 	p.rate = 0
 	p.mu.Unlock()
+}
+
+// SetFrameFaults replaces the ordered frame-level fault rules. Rules are
+// matched against Connect-Frame values in NATS messages; the first rule that
+// matches a unit applies. Count limits matches; zero means unlimited.
+func (p *Proxy) SetFrameFaults(rules []FrameFault) {
+	p.mu.Lock()
+	p.frameRules = make([]frameRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.Frames != nil {
+			rule.Frames = append([]string(nil), rule.Frames...)
+		}
+		remaining := int64(-1)
+		if rule.Count > 0 {
+			remaining = rule.Count
+		}
+		p.frameRules = append(p.frameRules, frameRule{fault: rule, remaining: remaining})
+	}
+	p.mu.Unlock()
+}
+
+// ClearFrameFaults removes all frame-level fault rules.
+func (p *Proxy) ClearFrameFaults() {
+	p.mu.Lock()
+	p.frameRules = nil
+	p.mu.Unlock()
+}
+
+// takeFrameFault consumes one match from the first applicable rule.
+func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction) (FrameFault, bool) {
+	if !unit.hasFrame {
+		return FrameFault{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.frameRules {
+		rule := &p.frameRules[i]
+		if rule.remaining == 0 {
+			continue
+		}
+		if rule.fault.Direction != DirectionBoth && rule.fault.Direction != direction {
+			continue
+		}
+		if !frameMatches(rule.fault.Frames, unit.frame) {
+			continue
+		}
+		if rule.remaining > 0 {
+			rule.remaining--
+		}
+		return rule.fault, true
+	}
+	return FrameFault{}, false
+}
+
+func (p *Proxy) linkDelay(direction Direction) time.Duration {
+	p.mu.Lock()
+	delay, jitter := p.delayC2S, p.jitter
+	if direction == ServerToClient {
+		delay = p.delayS2C
+	}
+	var extra time.Duration
+	if delay > 0 && jitter > 0 {
+		extra = time.Duration(p.rand.Uint64() % uint64(jitter))
+	}
+	p.mu.Unlock()
+	return delay + extra
+}
+
+func (p *Proxy) rateLimit() int64 {
+	p.mu.Lock()
+	rate := p.rate
+	p.mu.Unlock()
+	return rate
 }
 
 // Cut closes every live connection and refuses new ones until Restore.
@@ -294,47 +370,165 @@ func (p *Proxy) wait(extra time.Duration) bool {
 	}
 }
 
+// pipe forwards one direction of a proxied connection. It parses NATS units so
+// frame-level rules can delay, drop, duplicate, reorder, or split matched
+// Connect frames; non-NATS traffic passes through unchanged.
 func (p *Proxy) pipe(dst, src net.Conn, direction Direction) {
-	buf := make([]byte, 32<<10)
+	readBuf := make([]byte, 32<<10)
+	var pending []byte
+	var held []byte
+
+	flushHeld := func() error {
+		if held == nil {
+			return nil
+		}
+		err := p.writeUnit(dst, held, direction)
+		held = nil
+		return err
+	}
+
+	handleUnit := func(raw []byte, unit wireUnit) error {
+		rule, matched := p.takeFrameFault(unit, direction)
+		if !matched {
+			if err := p.writeUnit(dst, raw, direction); err != nil {
+				return err
+			}
+			return flushHeld()
+		}
+		switch rule.Action {
+		case FrameDrop:
+			return flushHeld()
+		case FrameReorder:
+			if err := flushHeld(); err != nil {
+				return err
+			}
+			held = append([]byte(nil), raw...)
+			return nil
+		case FrameDuplicate:
+			if err := p.writeUnit(dst, raw, direction); err != nil {
+				return err
+			}
+			if err := p.writeUnit(dst, raw, direction); err != nil {
+				return err
+			}
+		case FrameDelay:
+			if !p.wait(p.linkDelay(direction) + rule.Delay) {
+				return net.ErrClosed
+			}
+			if err := p.writeRaw(dst, raw); err != nil {
+				return err
+			}
+		case FramePartial:
+			if !p.wait(p.linkDelay(direction)) {
+				return net.ErrClosed
+			}
+			if err := p.writePartial(dst, raw, rule); err != nil {
+				return err
+			}
+		default:
+			if err := p.writeUnit(dst, raw, direction); err != nil {
+				return err
+			}
+		}
+		return flushHeld()
+	}
+
 	for {
-		n, err := src.Read(buf)
+		n, err := src.Read(readBuf)
 		if n > 0 {
-			p.mu.Lock()
-			delay, jitter, rate := p.delayC2S, p.jitter, p.rate
-			if direction == ServerToClient {
-				delay = p.delayS2C
-			}
-			var extra time.Duration
-			if delay > 0 && jitter > 0 {
-				extra = time.Duration(p.rand.Uint64() % uint64(jitter))
-			}
-			p.mu.Unlock()
-			if !p.wait(delay + extra) {
-				return
-			}
-			chunk := buf[:n]
-			for len(chunk) > 0 {
-				written, writeErr := dst.Write(chunk)
-				if written > 0 {
-					atomic.AddInt64(&p.bytes, int64(written))
-					if rate > 0 {
-						// One pause per chunk, not per byte: the chunk is
-						// already in the kernel buffer, and the next read
-						// waits for the link's share of time to pass.
-						pause := time.Duration(int64(written) * int64(time.Second) / rate)
-						if !p.wait(pause) {
-							return
-						}
+			pending = append(pending, readBuf[:n]...)
+			for len(pending) > 0 {
+				unit, consumed, status := parseWireUnit(pending)
+				switch status {
+				case wireIncomplete:
+					// Wait for the rest of the NATS unit.
+				case wirePassthrough:
+					if err := flushHeld(); err != nil {
+						return
 					}
+					if !p.wait(p.linkDelay(direction)) {
+						return
+					}
+					if err := p.writeRaw(dst, pending); err != nil {
+						return
+					}
+					pending = pending[:0]
+				case wireComplete:
+					raw := pending[:consumed]
+					if err := handleUnit(raw, unit); err != nil {
+						return
+					}
+					pending = pending[consumed:]
 				}
-				if writeErr != nil {
-					return
+				if status != wireComplete {
+					break
 				}
-				chunk = chunk[written:]
 			}
 		}
 		if err != nil {
+			if len(pending) > 0 {
+				_ = p.writeRaw(dst, pending)
+			}
+			_ = flushHeld()
 			return
 		}
 	}
+}
+
+// writeUnit applies the link latency and bandwidth cap to one raw unit.
+func (p *Proxy) writeUnit(dst net.Conn, raw []byte, direction Direction) error {
+	if !p.wait(p.linkDelay(direction)) {
+		return net.ErrClosed
+	}
+	return p.writeRaw(dst, raw)
+}
+
+// writeRaw writes all bytes and accounts for the configured bandwidth cap.
+func (p *Proxy) writeRaw(dst net.Conn, data []byte) error {
+	rate := p.rateLimit()
+	for len(data) > 0 {
+		written, err := dst.Write(data)
+		if written > 0 {
+			atomic.AddInt64(&p.bytes, int64(written))
+			if rate > 0 {
+				pause := time.Duration(int64(written) * int64(time.Second) / rate)
+				if !p.wait(pause) {
+					return net.ErrClosed
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return net.ErrClosed
+		}
+		data = data[written:]
+	}
+	return nil
+}
+
+// writePartial writes one matched unit in chunks, waiting Delay between chunks.
+func (p *Proxy) writePartial(dst net.Conn, data []byte, rule FrameFault) error {
+	chunkSize := rule.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = len(data) / 2
+		if chunkSize < 1 {
+			chunkSize = 1
+		}
+	}
+	for len(data) > 0 {
+		size := chunkSize
+		if size > len(data) {
+			size = len(data)
+		}
+		if err := p.writeRaw(dst, data[:size]); err != nil {
+			return err
+		}
+		data = data[size:]
+		if len(data) > 0 && rule.Delay > 0 && !p.wait(rule.Delay) {
+			return net.ErrClosed
+		}
+	}
+	return nil
 }

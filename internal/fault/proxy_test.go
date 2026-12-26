@@ -95,7 +95,8 @@ func TestProxyDelayAndRestoreLink(t *testing.T) {
 }
 
 // startTimedAckServer writes one byte immediately on accept, then records when
-// the client's one-byte acknowledgment reaches the upstream server.
+// the client's one-byte acknowledgment reaches the upstream server. The byte is
+// lowercase so it cannot be mistaken for the start of a NATS command line.
 func startTimedAckServer(t *testing.T) (string, <-chan time.Time) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -112,7 +113,7 @@ func startTimedAckServer(t *testing.T) (string, <-chan time.Time) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				if _, err := c.Write([]byte("H")); err != nil {
+				if _, err := c.Write([]byte("h")); err != nil {
 					return
 				}
 				one := make([]byte, 1)
