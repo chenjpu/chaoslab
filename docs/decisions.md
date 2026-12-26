@@ -116,6 +116,24 @@ ADR-CL-012 的帧级规则最初只能按方向和帧名全局匹配；为避免
 - `light --seed 1 --duration 10s --workers 4 --services 5 --faults none --frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms'`：5,562 calls，strict/lenient PASS；
 - `light --seed 2 --duration 10s --workers 4 --services 5 --faults none --frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open'`：7,888 calls，strict/lenient PASS，`events.jsonl` 记录 390 条仅命中 `/svc01/Count` 的 `open` 里程碑事件。
 
+## ADR-CL-014 `opening-cancel` 定向场景
+
+**状态**：已采纳
+
+F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短时、可复现、逐变体断言的高密度定向场景，而不是继续加大随机负载。新增 scenario `opening-cancel`（level `opening-cancel`），默认 `duration=10s`、`workers=8`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`；该场景管理自己的注入，若用户同时传 `--faults`（非 none）或 `--frame-faults` 则在 `ResolveConfig` 报错，避免与场景内部规则冲突。
+
+实现（`internal/target/connectnats/opening_cancel.go`）：
+- setup 在 proxy 安装帧级规则：`FrameDelay`、`ServerToClient`、`Frames=ready`、`Delay=50ms`，使每个调用在终止时仍处于 opening；规则随 setup 写入 `events.jsonl` 的 `frame-faults` 事件。
+- 8 种变体按 worker/call/seed 轮转：`receive-ctx-cancel`、`receive-close`、`receive-deadline`（server-stream `Count`，`CallServerStream` 后阻塞 `Receive`，5ms 后 cancel/Close 或 5ms 内层 deadline）、`send-ctx-cancel`、`send-close`、`send-deadline`（client-stream `Collect`，第一次 `Send` 发 open 后第二次 `Send` 阻塞，再 cancel/Close/deadline）、`transport-close`、`transport-shutdown`（为每次调用建立独立 NATS 连接/Transport/Client，`CallServerStream` 发 open 后在 ready 到达前执行 `Transport.Close` 或 2s 限时 `Shutdown`，复用同一 client metrics side）。
+- 每个 call 记录 `ExpectedCode`（`canceled` 或 `deadline_exceeded`），由现有 oracle 校验：错误码不符/意外成功、服务端流未随 cancel 排空、metrics 生命周期/资源基线/发现对账均由 strict/lenient 捕获；call ID 编码变体与 worker/序号，失败可定位。
+- 共享客户端连接上 50ms ready 延迟按 TCP 顺序串行化；worker 每次调用后节流 `2 × readyDelay × workers`（总吞吐约 10 calls/s），避免并发 opening 路由排队超过 §10.5 宽限期（首次未节流的实现出现过 80 条服务端流积压）。
+- 执行流程 `executeOpeningCancel` 只跑初始/最终 micro discovery、早/晚 metrics 与定向 load，不跑通用 probe/recovery/post 调用；summary/report/reproduce 复用现有结构，`reproduceCommand` 与 report 会写出 `--frame-faults`。
+
+**证据**：`profiles_test.go` 覆盖 opening-cancel 默认值与非空 `--faults`/`--frame-faults` 拒绝；实跑（Go 1.27.5）：
+- `opening-cancel --seed 1 --duration 5s --workers 4 --services 5`：50 calls，8 种变体各 4–8 次，strict/lenient PASS，客户端/服务端 metrics live=0；
+- `opening-cancel --seed 1 --duration 10s --workers 8 --services 5`（默认）：104 calls，strict/lenient PASS；
+- `go run -race opening-cancel --seed 2 --duration 5s --workers 4 --services 5`：49 calls，strict/lenient PASS，无 data race。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

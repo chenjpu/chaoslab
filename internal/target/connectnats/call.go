@@ -40,18 +40,19 @@ import (
 // PayloadSeed and PayloadSizes inside invoke so large streams do not keep whole
 // request sets in memory.
 type callPlan struct {
-	ID           string
-	Phase        string
-	ServiceIdx   int
-	MethodIdx    int
-	Shape        string
-	Behavior     string
-	PayloadSeed  uint64
-	PayloadSizes []int
-	StreamCount  int
-	ExpectedCode string
-	Recovery     bool
-	Timeout      time.Duration
+	ID             string
+	Phase          string
+	ServiceIdx     int
+	MethodIdx      int
+	Shape          string
+	Behavior       string
+	PayloadSeed    uint64
+	PayloadSizes   []int
+	StreamCount    int
+	ExpectedCode   string
+	Recovery       bool
+	Timeout        time.Duration
+	OpeningVariant string
 }
 
 type invokeResult struct {
@@ -135,6 +136,9 @@ func safeClose(stream connect.ClientStream) {
 
 func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	method := &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
+	if plan.OpeningVariant != "" {
+		return r.invokeOpeningCancel(ctx, method, plan)
+	}
 	client := r.currentClient()
 	switch plan.Shape {
 	case model.ShapeUnary:

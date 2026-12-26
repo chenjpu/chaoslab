@@ -55,6 +55,18 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("unexpected heavy defaults: %+v", cfg)
 	}
 
+	cfg, err = ResolveConfig(model.Config{Scenario: "opening-cancel", Seed: 1})
+	if err != nil {
+		t.Fatalf("opening-cancel defaults: %v", err)
+	}
+	if cfg.Duration != 10*time.Second || cfg.Workers != 8 || cfg.Services != 5 ||
+		cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
+		t.Fatalf("unexpected opening-cancel defaults: %+v", cfg)
+	}
+	if cfg, err = ResolveConfig(model.Config{Scenario: "opening-cancel", Seed: 1, FaultSet: []string{}}); err != nil {
+		t.Fatalf("opening-cancel --faults none: %v", err)
+	}
+
 	for _, tc := range []struct {
 		name string
 		cfg  model.Config
@@ -65,6 +77,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"bad service count", model.Config{Scenario: "smoke", Services: 4}},
 		{"unknown fault", model.Config{Scenario: "smoke", FaultSet: []string{"proxy-delay", "meteor"}}},
 		{"invalid frame fault", model.Config{Scenario: "smoke", FrameFaults: []string{"action=drop,meteor=1"}}},
+		{"opening-cancel extra faults", model.Config{Scenario: "opening-cancel", FaultSet: []string{"proxy-delay"}}},
+		{"opening-cancel extra frame faults", model.Config{Scenario: "opening-cancel", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

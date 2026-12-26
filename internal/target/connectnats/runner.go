@@ -305,6 +305,17 @@ func (r *Runner) setup(ctx context.Context) error {
 		return err
 	}
 	r.proxy = proxy
+	if r.cfg.Scenario == openingCancelScenario {
+		proxy.SetFrameFaults([]fault.FrameFault{{
+			Action:    fault.FrameDelay,
+			Direction: fault.ServerToClient,
+			Frames:    []string{"ready"},
+			Delay:     openingReadyDelay,
+		}})
+		r.event("setup", "frame-faults", "opening-cancel ready delay installed", map[string]any{
+			"rules": []string{"action=delay,direction=s2c,frames=ready,delay=" + openingReadyDelay.String()},
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {
