@@ -178,6 +178,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == callbackPanicScenario {
 		return r.executeCallbackPanic(ctx)
 	}
+	if r.cfg.Scenario == protocolAdversarialScenario {
+		return r.executeProtocolAdversarial(ctx)
+	}
 	if r.cfg.Scenario == cancelLossScenario {
 		return r.executeCancelLoss(ctx)
 	}

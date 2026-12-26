@@ -16,6 +16,9 @@ package fault
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +40,8 @@ const (
 	// FramePartial splits the matched NATS message into chunks separated by
 	// Delay, using ChunkSize when positive or half the message otherwise.
 	FramePartial
+	// FrameMutate rewrites headers and/or the payload of the matched message.
+	FrameMutate
 )
 
 // FrameFault describes one frame-level fault rule. Frames holds Connect-Frame
@@ -57,11 +62,42 @@ type FrameFault struct {
 	Delay      time.Duration
 	ChunkSize  int
 	Count      int64
+	// PerStreamCount applies Count independently to each Connect-Stream token
+	// instead of once for the whole run.
+	PerStreamCount bool
+	SetHeaders     map[string][]string
+	AppendHeaders  map[string]string
+	RemoveHeaders  []string
+	ReplacePayload bool
+	Payload        []byte
+}
+
+func copyHeaderValues(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for key, values := range in {
+		out[key] = append([]string(nil), values...)
+	}
+	return out
+}
+
+func copyHeaderSingles(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }
 
 type frameRule struct {
-	fault     FrameFault
-	remaining int64 // -1 unlimited; >0 remaining matches; 0 exhausted
+	fault           FrameFault
+	remaining       int64 // -1 unlimited; >0 remaining matches; 0 exhausted
+	streamRemaining map[string]int64
 }
 
 // wireUnit is the metadata parseWireUnit exposes for one NATS protocol unit.
@@ -243,6 +279,163 @@ func connectFieldsFromHeaders(block []byte) (frame string, hasFrame bool, proced
 		}
 	}
 	return frame, hasFrame, procedure, stream, requestSubject
+}
+
+// mutateWireUnit rewrites one parsed NATS HPUB/HMSG unit according to the
+// mutation fields of rule. Existing header order is preserved for untouched
+// lines; SetHeaders replaces matching lines, AppendHeaders adds one value, and
+// RemoveHeaders drops matching lines.
+func mutateWireUnit(raw []byte, rule FrameFault) ([]byte, error) {
+	lineEnd := bytes.Index(raw, []byte("\r\n"))
+	if lineEnd < 0 {
+		return nil, fmt.Errorf("mutate: missing NATS control line")
+	}
+	fields := bytes.Fields(raw[:lineEnd])
+	if len(fields) < 4 {
+		return nil, fmt.Errorf("mutate: short NATS control line")
+	}
+	command := string(fields[0])
+	if command != "HPUB" && command != "HMSG" {
+		return raw, nil
+	}
+	headerLen, totalLen, ok := payloadLayout(command, fields)
+	if !ok || headerLen < 0 || totalLen < headerLen {
+		return nil, fmt.Errorf("mutate: invalid lengths for %s", command)
+	}
+	payloadStart := lineEnd + 2
+	if payloadStart+totalLen+2 > len(raw) {
+		return nil, fmt.Errorf("mutate: truncated %s payload", command)
+	}
+	headerBlock := raw[payloadStart : payloadStart+headerLen]
+	payload := raw[payloadStart+headerLen : payloadStart+totalLen]
+	if rule.ReplacePayload {
+		payload = append([]byte(nil), rule.Payload...)
+	}
+
+	type headerLine struct {
+		key   string
+		value string
+	}
+	var lines []headerLine
+	rest := headerBlock
+	if idx := bytes.Index(rest, []byte("\r\n")); idx >= 0 {
+		rest = rest[idx+2:]
+	}
+	for len(rest) > 0 {
+		lineEnd := bytes.Index(rest, []byte("\r\n"))
+		if lineEnd < 0 {
+			break
+		}
+		line := rest[:lineEnd]
+		rest = rest[lineEnd+2:]
+		if len(line) == 0 {
+			continue
+		}
+		key, value, found := bytes.Cut(line, []byte(":"))
+		if !found {
+			continue
+		}
+		lines = append(lines, headerLine{key: string(bytes.TrimSpace(key)), value: string(bytes.TrimSpace(value))})
+	}
+	remove := make(map[string]bool, len(rule.RemoveHeaders))
+	for _, key := range rule.RemoveHeaders {
+		remove[strings.ToLower(strings.TrimSpace(key))] = true
+	}
+	if len(remove) > 0 {
+		filtered := lines[:0]
+		for _, line := range lines {
+			if !remove[strings.ToLower(line.key)] {
+				filtered = append(filtered, line)
+			}
+		}
+		lines = filtered
+	}
+	if len(rule.SetHeaders) > 0 {
+		keys := make([]string, 0, len(rule.SetHeaders))
+		for key := range rule.SetHeaders {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			values := rule.SetHeaders[key]
+			lower := strings.ToLower(strings.TrimSpace(key))
+			replaced := false
+			out := lines[:0]
+			for _, line := range lines {
+				if strings.ToLower(line.key) == lower {
+					if !replaced {
+						for _, value := range values {
+							out = append(out, headerLine{key: key, value: value})
+						}
+						replaced = true
+					}
+					continue
+				}
+				out = append(out, line)
+			}
+			lines = out
+			if !replaced {
+				for _, value := range values {
+					lines = append(lines, headerLine{key: key, value: value})
+				}
+			}
+		}
+	}
+	if len(rule.AppendHeaders) > 0 {
+		keys := make([]string, 0, len(rule.AppendHeaders))
+		for key := range rule.AppendHeaders {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			lines = append(lines, headerLine{key: key, value: rule.AppendHeaders[key]})
+		}
+	}
+	var header bytes.Buffer
+	header.WriteString("NATS/1.0\r\n")
+	for _, line := range lines {
+		header.WriteString(line.key)
+		header.WriteString(": ")
+		header.WriteString(line.value)
+		header.WriteString("\r\n")
+	}
+	header.WriteString("\r\n")
+
+	newHeaderLen := header.Len()
+	newTotalLen := newHeaderLen + len(payload)
+	fields[len(fields)-2] = []byte(strconv.Itoa(newHeaderLen))
+	fields[len(fields)-1] = []byte(strconv.Itoa(newTotalLen))
+	var out bytes.Buffer
+	out.Write(bytes.Join(fields, []byte(" ")))
+	out.WriteString("\r\n")
+	out.Write(header.Bytes())
+	out.Write(payload)
+	out.WriteString("\r\n")
+	return out.Bytes(), nil
+}
+
+// rewriteInfoWithoutHeaders rewrites the server INFO line so a new nats.go
+// client treats the broker as header-less. The scenario uses it to exercise
+// ErrHeadersNotSupported without changing the real nats-server.
+func rewriteInfoWithoutHeaders(raw []byte) ([]byte, error) {
+	if !bytes.HasPrefix(raw, []byte("INFO ")) || !bytes.HasSuffix(raw, []byte("\r\n")) {
+		return nil, fmt.Errorf("info rewrite: not an INFO line")
+	}
+	payload := raw[len("INFO ") : len(raw)-2]
+	var info map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &info); err != nil {
+		return nil, fmt.Errorf("info rewrite: %w", err)
+	}
+	info["headers"] = json.RawMessage("false")
+	rewritten, err := json.Marshal(info)
+	if err != nil {
+		return nil, fmt.Errorf("info rewrite: %w", err)
+	}
+	out := make([]byte, 0, len("INFO ")+len(rewritten)+2)
+	out = append(out, "INFO "...)
+	out = append(out, rewritten...)
+	out = append(out, '\r', '\n')
+	return out, nil
 }
 
 func frameMatches(frames []string, want string) bool {

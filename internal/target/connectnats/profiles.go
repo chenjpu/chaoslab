@@ -24,19 +24,20 @@ import (
 )
 
 const (
-	oneMiB                 = 1 << 20
-	heavyBigMax            = 257 << 10
-	burstReserved          = "burst"
-	lightScenario          = "light"
-	smokeScenario          = "smoke"
-	heavyScenario          = "heavy"
-	openingCancelScenario  = "opening-cancel"
-	lateFrameScenario      = "late-frame"
-	creditStallScenario    = "credit-stall"
-	slowConsumerScenario   = "slow-consumer"
-	restartOpeningScenario = "restart-opening"
-	cancelLossScenario     = "cancel-loss"
-	callbackPanicScenario  = "callback-panic"
+	oneMiB                      = 1 << 20
+	heavyBigMax                 = 257 << 10
+	burstReserved               = "burst"
+	lightScenario               = "light"
+	smokeScenario               = "smoke"
+	heavyScenario               = "heavy"
+	openingCancelScenario       = "opening-cancel"
+	lateFrameScenario           = "late-frame"
+	creditStallScenario         = "credit-stall"
+	slowConsumerScenario        = "slow-consumer"
+	restartOpeningScenario      = "restart-opening"
+	cancelLossScenario          = "cancel-loss"
+	callbackPanicScenario       = "callback-panic"
+	protocolAdversarialScenario = "protocol-adversarial"
 )
 
 // workloadProfile is the per-level payload and stream mix.
@@ -130,6 +131,13 @@ var profiles = map[string]workloadProfile{
 		streamMin:        1,
 		streamMax:        2,
 	},
+	model.LevelProtocolAdversarial: {
+		name:             model.LevelProtocolAdversarial,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        4,
+	},
 }
 
 // ResolveConfig fills profile defaults and validates values. The zero FaultSet
@@ -159,10 +167,12 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelCancelLoss
 	case callbackPanicScenario:
 		cfg.Level = model.LevelCallbackPanic
+	case protocolAdversarialScenario:
+		cfg.Level = model.LevelProtocolAdversarial
 	case burstReserved:
 		return cfg, fmt.Errorf("scenario %q is reserved and not implemented in this slice", cfg.Scenario)
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, or callback-panic)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, or protocol-adversarial)", cfg.Scenario)
 	}
 	if _, ok := profiles[cfg.Level]; !ok {
 		return cfg, fmt.Errorf("unsupported level %q", cfg.Level)
@@ -176,7 +186,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial:
 			cfg.Duration = 10 * time.Second
 		case model.LevelCreditStall, model.LevelSlowConsumer, model.LevelCancelLoss:
 			cfg.Duration = 8 * time.Second
@@ -207,6 +217,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = cancelLossWorkers
 		case model.LevelCallbackPanic:
 			cfg.Workers = callbackPanicWorkers
+		case model.LevelProtocolAdversarial:
+			cfg.Workers = protocolAdversarialWorkers
 		}
 	}
 	if cfg.Workers < 1 || cfg.Workers > 2048 {
@@ -214,6 +226,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	}
 	if cfg.Services == 0 {
 		switch cfg.Level {
+		case model.LevelProtocolAdversarial:
+			cfg.Services = protocolAdversarialServices
 		case model.LevelSmoke, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
@@ -229,7 +243,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		switch cfg.Level {
 		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
-			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
+			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -247,7 +261,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		case model.LevelHeavy:
 			cfg.Settle = 3 * time.Second
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
-			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
+			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial:
 			cfg.Settle = 1 * time.Second
 		}
 	}
@@ -268,7 +282,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		case model.LevelSmoke:
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
-			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
+			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial:
 			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
@@ -276,7 +290,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	}
 	switch cfg.Scenario {
 	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario,
-		restartOpeningScenario, cancelLossScenario, callbackPanicScenario:
+		restartOpeningScenario, cancelLossScenario, callbackPanicScenario, protocolAdversarialScenario:
 		if len(cfg.FaultSet) > 0 {
 			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
 		}

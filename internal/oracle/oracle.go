@@ -456,6 +456,12 @@ func evaluateCall(
 				v.Message = fmt.Sprintf("error %q message %q does not contain %q", call.ErrorCode, call.ErrorMessage, call.ExpectedErrorContains)
 				addBoth(v)
 			}
+			if call.ExpectedErrorEmpty && call.ErrorMessage != "" {
+				v := base
+				v.Rule = "error-message-not-empty"
+				v.Message = fmt.Sprintf("error %q message %q should be empty after control-frame downgrade", call.ErrorCode, call.ErrorMessage)
+				addBoth(v)
+			}
 			if call.Behavior == model.BehaviorFail {
 				wantDetail := "chaos-detail:" + call.ID
 				if call.ErrorDetail != wantDetail {

@@ -50,6 +50,31 @@ func TestParseFrameFault(t *testing.T) {
 	}
 }
 
+func TestParseFrameFaultMutateFields(t *testing.T) {
+	rule, err := ParseFrameFault("direction=s2c,action=mutate,frames=end,set_header=X-Bad:one|X-Other:two,append_header=X-Dup:again,remove_header=Connect-Seq|Connect-Consumed,payload=not-json")
+	if err != nil {
+		t.Fatalf("ParseFrameFault mutate: %v", err)
+	}
+	if rule.Action != FrameMutate || !rule.ReplacePayload || string(rule.Payload) != "not-json" {
+		t.Fatalf("mutate rule = %+v", rule)
+	}
+	if !reflect.DeepEqual(rule.SetHeaders, map[string][]string{"X-Bad": {"one"}, "X-Other": {"two"}}) ||
+		!reflect.DeepEqual(rule.AppendHeaders, map[string]string{"X-Dup": "again"}) ||
+		!reflect.DeepEqual(rule.RemoveHeaders, []string{"Connect-Seq", "Connect-Consumed"}) {
+		t.Fatalf("mutate fields = %+v", rule)
+	}
+	for _, spec := range []string{
+		"action=mutate",
+		"action=mutate,set_header=NoColon",
+		"action=mutate,append_header=X-A:one|X-A:two",
+		"action=mutate,remove_headers=",
+	} {
+		if _, err := ParseFrameFault(spec); err == nil {
+			t.Errorf("ParseFrameFault(%q) succeeded, want error", spec)
+		}
+	}
+}
+
 func TestParseFrameFaultSpecs(t *testing.T) {
 	if specs, err := ParseFrameFaultSpecs("  "); err != nil || specs != nil {
 		t.Fatalf("empty specs = %v, %v", specs, err)

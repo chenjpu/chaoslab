@@ -52,6 +52,7 @@ type callPlan struct {
 	StreamCount           int
 	ExpectedCode          string
 	ExpectedErrorContains string
+	ExpectedErrorEmpty    bool
 	Recovery              bool
 	Timeout               time.Duration
 	OpeningVariant        string
@@ -63,6 +64,7 @@ type callPlan struct {
 	ExpectNoTrailer       bool
 	ExpectCancel          bool
 	CallbackVariant       string
+	ProtocolVariant       string
 	MethodOverride        *MethodDef
 	ServiceOverride       string
 }
@@ -164,6 +166,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	method := r.methodForPlan(plan)
 	if plan.CallbackVariant != "" {
 		return r.invokeCallbackPanic(ctx, method, plan)
+	}
+	if plan.ProtocolVariant != "" {
+		return r.invokeProtocolAdversarial(ctx, method, plan)
 	}
 	if plan.OpeningVariant != "" {
 		return r.invokeOpeningCancel(ctx, method, plan)
@@ -380,6 +385,7 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 		StartedUnixMS:         started.UnixMilli(),
 		ExpectedCode:          plan.ExpectedCode,
 		ExpectedErrorContains: plan.ExpectedErrorContains,
+		ExpectedErrorEmpty:    plan.ExpectedErrorEmpty,
 		ExpectNoHeader:        plan.ExpectNoHeader,
 		ExpectNoTrailer:       plan.ExpectNoTrailer,
 		ExpectCancel:          plan.ExpectCancel,

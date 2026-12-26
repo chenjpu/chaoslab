@@ -16,6 +16,7 @@ package fault
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"testing"
 )
@@ -77,6 +78,31 @@ func TestParseWireUnitPlainNATSTraffic(t *testing.T) {
 		if status != wireComplete || consumed != len(raw) || unit.hasFrame {
 			t.Fatalf("parse %q = unit=%+v consumed=%d status=%v", raw, unit, consumed, status)
 		}
+	}
+}
+
+func TestRewriteInfoWithoutHeaders(t *testing.T) {
+	raw := []byte("INFO {\"server_id\":\"test\",\"proto\":1,\"headers\":true,\"max_payload\":4096}\r\n")
+	got, err := rewriteInfoWithoutHeaders(raw)
+	if err != nil {
+		t.Fatalf("rewriteInfoWithoutHeaders: %v", err)
+	}
+	if !bytes.HasPrefix(got, []byte("INFO ")) || !bytes.HasSuffix(got, []byte("\r\n")) {
+		t.Fatalf("rewritten INFO framing = %q", got)
+	}
+	var info struct {
+		Headers    bool `json:"headers"`
+		Proto      int  `json:"proto"`
+		MaxPayload int  `json:"max_payload"`
+	}
+	if err := json.Unmarshal(got[len("INFO "):len(got)-2], &info); err != nil {
+		t.Fatalf("unmarshal rewritten INFO: %v", err)
+	}
+	if info.Headers || info.Proto != 1 || info.MaxPayload != 4096 {
+		t.Fatalf("rewritten INFO = %+v", info)
+	}
+	if _, err := rewriteInfoWithoutHeaders([]byte("PING\r\n")); err == nil {
+		t.Fatal("rewriteInfoWithoutHeaders accepted a non-INFO line")
 	}
 }
 

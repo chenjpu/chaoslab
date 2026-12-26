@@ -79,6 +79,8 @@ func (r *Runner) scenarioKeepalive() (time.Duration, time.Duration, bool) {
 		return restartKeepaliveInterval, restartKeepaliveTimeout, true
 	case cancelLossScenario:
 		return cancelKeepaliveInterval, cancelKeepaliveTimeout, true
+	case protocolAdversarialScenario:
+		return protocolKeepaliveInterval, protocolKeepaliveTimeout, true
 	default:
 		return 0, 0, false
 	}
