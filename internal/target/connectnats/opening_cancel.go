@@ -201,15 +201,22 @@ func invokeOpeningReceive(ctx context.Context, client *connect.Client, method *M
 	}
 	out.sent = 1
 	defer safeClose(stream)
+	receive := func() error {
+		for {
+			var msg wrapperspb.UInt64Value
+			err := stream.Receive(&msg)
+			if err != nil || !plan.LoopReceive {
+				return err
+			}
+		}
+	}
 	if strings.HasSuffix(plan.OpeningVariant, "deadline") {
-		var msg wrapperspb.UInt64Value
-		out.err = stream.Receive(&msg)
+		out.err = receive()
 		return out
 	}
 	receiveErr := make(chan error, 1)
 	go func() {
-		var msg wrapperspb.UInt64Value
-		receiveErr <- stream.Receive(&msg)
+		receiveErr <- receive()
 	}()
 	timer := time.NewTimer(openingActionDelay)
 	defer timer.Stop()

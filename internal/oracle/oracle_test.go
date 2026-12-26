@@ -108,6 +108,29 @@ func TestUnexpectedErrorOutsideFaultsFailsBoth(t *testing.T) {
 	}
 }
 
+func TestLateMetadataExpectationViolations(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0, "canceled")
+	call.ExpectedCode = "canceled"
+	call.ExpectNoHeader = true
+	call.ExpectNoTrailer = true
+	call.MetaHeaderGot = "late-header"
+	call.MetaTrailerGot = "late-trailer"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "late-response-header-visible") != 1 ||
+		countRule(report.Strict, "late-response-trailer-visible") != 1 {
+		t.Fatalf("strict missing late metadata violations: %v", report.Strict)
+	}
+	if countRule(report.Lenient, "late-response-header-visible") != 1 ||
+		countRule(report.Lenient, "late-response-trailer-visible") != 1 {
+		t.Fatalf("lenient missing late metadata violations: %v", report.Lenient)
+	}
+}
+
 func TestDirectionalDelayFaultCodesMatchProxyDelay(t *testing.T) {
 	t0 := baseTime()
 	for _, kind := range []string{"proxy-delay-c2s", "proxy-delay-s2c"} {

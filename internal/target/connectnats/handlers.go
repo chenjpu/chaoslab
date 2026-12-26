@@ -151,6 +151,11 @@ func handlerFor(method MethodDef) connect.ServerFunc {
 			if req.Value > 10000 {
 				return connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("count %d exceeds 10000", req.Value))
 			}
+			// Send headers as their own frame before any message, so frame-level
+			// late-frame scenarios can delay response metadata independently.
+			if err := stream.SendHeaders(); err != nil {
+				return err
+			}
 			for i := uint64(1); i <= req.Value; i++ {
 				if err := stream.Send(&wrapperspb.UInt64Value{Value: i}); err != nil {
 					return err

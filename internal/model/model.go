@@ -26,6 +26,8 @@ const (
 	LevelBurst = "burst"
 	// LevelOpeningCancel is the targeted opening-handshake cancellation profile.
 	LevelOpeningCancel = "opening-cancel"
+	// LevelLateFrame is the targeted late-frame-after-terminal profile.
+	LevelLateFrame = "late-frame"
 )
 
 // Call outcomes recorded in the ledger.
@@ -103,6 +105,8 @@ type CallRecord struct {
 	Nonce           string    `json:"nonce"`
 	MetaHeaderGot   string    `json:"meta_header_got,omitempty"`
 	MetaTrailerGot  string    `json:"meta_trailer_got,omitempty"`
+	ExpectNoHeader  bool      `json:"expect_no_header,omitempty"`
+	ExpectNoTrailer bool      `json:"expect_no_trailer,omitempty"`
 	FaultsAtStart   []string  `json:"faults_at_start,omitempty"`
 	FaultsAtEnd     []string  `json:"faults_at_end,omitempty"`
 	Recovery        bool      `json:"recovery,omitempty"`

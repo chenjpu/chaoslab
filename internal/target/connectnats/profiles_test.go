@@ -67,6 +67,18 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("opening-cancel --faults none: %v", err)
 	}
 
+	cfg, err = ResolveConfig(model.Config{Scenario: "late-frame", Seed: 1})
+	if err != nil {
+		t.Fatalf("late-frame defaults: %v", err)
+	}
+	if cfg.Duration != 10*time.Second || cfg.Workers != 5 || cfg.Services != 5 ||
+		cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
+		t.Fatalf("unexpected late-frame defaults: %+v", cfg)
+	}
+	if cfg, err = ResolveConfig(model.Config{Scenario: "late-frame", Seed: 1, FaultSet: []string{}}); err != nil {
+		t.Fatalf("late-frame --faults none: %v", err)
+	}
+
 	for _, tc := range []struct {
 		name string
 		cfg  model.Config
@@ -79,6 +91,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"invalid frame fault", model.Config{Scenario: "smoke", FrameFaults: []string{"action=drop,meteor=1"}}},
 		{"opening-cancel extra faults", model.Config{Scenario: "opening-cancel", FaultSet: []string{"proxy-delay"}}},
 		{"opening-cancel extra frame faults", model.Config{Scenario: "opening-cancel", FrameFaults: []string{"action=drop"}}},
+		{"late-frame extra faults", model.Config{Scenario: "late-frame", FaultSet: []string{"proxy-delay"}}},
+		{"late-frame extra frame faults", model.Config{Scenario: "late-frame", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

@@ -151,6 +151,18 @@ func evaluateCall(
 		v.Message = call.ProtocolNote
 		addBoth(v)
 	}
+	if call.ExpectNoHeader && call.MetaHeaderGot != "" {
+		v := base
+		v.Rule = "late-response-header-visible"
+		v.Message = fmt.Sprintf("late response header %q became visible after terminal", call.MetaHeaderGot)
+		addBoth(v)
+	}
+	if call.ExpectNoTrailer && call.MetaTrailerGot != "" {
+		v := base
+		v.Rule = "late-response-trailer-visible"
+		v.Message = fmt.Sprintf("late response trailer %q became visible after terminal", call.MetaTrailerGot)
+		addBoth(v)
+	}
 
 	strictOverlap := overlappingFaults(call, faults, strictPostFaultGrace)
 	lenientOverlap := overlappingFaults(call, faults, lenientPostFaultGrace)

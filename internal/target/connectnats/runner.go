@@ -316,6 +316,22 @@ func (r *Runner) setup(ctx context.Context) error {
 			"rules": []string{"action=delay,direction=s2c,frames=ready,delay=" + openingReadyDelay.String()},
 		})
 	}
+	if r.cfg.Scenario == lateFrameScenario {
+		rules := r.lateFrameRules()
+		proxy.SetFrameFaults(rules)
+		descriptions := make([]string, 0, len(rules))
+		for _, rule := range rules {
+			descriptions = append(descriptions, fmt.Sprintf(
+				"action=delay,direction=s2c,frames=%s,procedures=%s,delay=%s",
+				strings.Join(rule.Frames, "|"),
+				strings.Join(rule.Procedures, "|"),
+				rule.Delay,
+			))
+		}
+		r.event("setup", "frame-faults", "late-frame rules installed", map[string]any{
+			"rules": descriptions,
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {
