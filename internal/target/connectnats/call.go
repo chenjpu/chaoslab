@@ -62,6 +62,23 @@ type callPlan struct {
 	ExpectNoHeader        bool
 	ExpectNoTrailer       bool
 	ExpectCancel          bool
+	CallbackVariant       string
+	MethodOverride        *MethodDef
+	ServiceOverride       string
+}
+
+func (r *Runner) methodForPlan(plan callPlan) *MethodDef {
+	if plan.MethodOverride != nil {
+		return plan.MethodOverride
+	}
+	return &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
+}
+
+func (r *Runner) serviceTokenForPlan(plan callPlan) string {
+	if plan.ServiceOverride != "" {
+		return plan.ServiceOverride
+	}
+	return r.topo.Services[plan.ServiceIdx].Token
 }
 
 type invokeResult struct {
@@ -144,7 +161,10 @@ func safeClose(stream connect.ClientStream) {
 }
 
 func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
-	method := &r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx]
+	method := r.methodForPlan(plan)
+	if plan.CallbackVariant != "" {
+		return r.invokeCallbackPanic(ctx, method, plan)
+	}
 	if plan.OpeningVariant != "" {
 		return r.invokeOpeningCancel(ctx, method, plan)
 	}
@@ -346,13 +366,14 @@ func invokeBidi(ctx context.Context, client *connect.Client, plan callPlan, meth
 // a row, including for a hang or an escaped panic.
 func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 	started := time.Now().UTC()
+	method := r.methodForPlan(plan)
 	rec := model.CallRecord{
 		ID:                    plan.ID,
 		Seed:                  r.cfg.Seed,
 		Phase:                 plan.Phase,
-		Service:               r.topo.Services[plan.ServiceIdx].Token,
-		Procedure:             r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Spec.Procedure,
-		Method:                r.topo.Services[plan.ServiceIdx].Methods[plan.MethodIdx].Name,
+		Service:               r.serviceTokenForPlan(plan),
+		Procedure:             method.Spec.Procedure,
+		Method:                method.Name,
 		Shape:                 plan.Shape,
 		Behavior:              plan.Behavior,
 		StartedAt:             started,
