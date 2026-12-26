@@ -108,6 +108,32 @@ func TestUnexpectedErrorOutsideFaultsFailsBoth(t *testing.T) {
 	}
 }
 
+func TestExpectedErrorMessageContains(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0, "data_loss")
+	call.ExpectedCode = "data_loss"
+	call.ExpectedErrorContains = "response queue overflowed"
+	call.ErrorMessage = "something else"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "error-message-mismatch") != 1 ||
+		countRule(report.Lenient, "error-message-mismatch") != 1 {
+		t.Fatalf("missing error-message-mismatch: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	call.ErrorMessage = "response queue overflowed: sent too fast"
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("matching message still reported: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
 func TestLateMetadataExpectationViolations(t *testing.T) {
 	t0 := baseTime()
 	call := failingCall(t0, "canceled")

@@ -79,16 +79,24 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("late-frame --faults none: %v", err)
 	}
 
-	cfg, err = ResolveConfig(model.Config{Scenario: "credit-stall", Seed: 1})
-	if err != nil {
-		t.Fatalf("credit-stall defaults: %v", err)
-	}
-	if cfg.Duration != 8*time.Second || cfg.Workers != 4 || cfg.Services != 5 ||
-		cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
-		t.Fatalf("unexpected credit-stall defaults: %+v", cfg)
-	}
-	if _, err = ResolveConfig(model.Config{Scenario: "credit-stall", Seed: 1, FaultSet: []string{}}); err != nil {
-		t.Fatalf("credit-stall --faults none: %v", err)
+	for _, tc := range []struct {
+		name    string
+		workers int
+	}{
+		{name: "credit-stall", workers: 4},
+		{name: "slow-consumer", workers: 2},
+	} {
+		cfg, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1})
+		if err != nil {
+			t.Fatalf("%s defaults: %v", tc.name, err)
+		}
+		if cfg.Duration != 8*time.Second || cfg.Workers != tc.workers || cfg.Services != 5 ||
+			cfg.CallTimeout != 8*time.Second || cfg.Settle != time.Second || len(cfg.FaultSet) != 0 {
+			t.Fatalf("unexpected %s defaults: %+v", tc.name, cfg)
+		}
+		if _, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1, FaultSet: []string{}}); err != nil {
+			t.Fatalf("%s --faults none: %v", tc.name, err)
+		}
 	}
 
 	for _, tc := range []struct {
@@ -107,6 +115,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"late-frame extra frame faults", model.Config{Scenario: "late-frame", FrameFaults: []string{"action=drop"}}},
 		{"credit-stall extra faults", model.Config{Scenario: "credit-stall", FaultSet: []string{"proxy-delay"}}},
 		{"credit-stall extra frame faults", model.Config{Scenario: "credit-stall", FrameFaults: []string{"action=drop"}}},
+		{"slow-consumer extra faults", model.Config{Scenario: "slow-consumer", FaultSet: []string{"proxy-delay"}}},
+		{"slow-consumer extra frame faults", model.Config{Scenario: "slow-consumer", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

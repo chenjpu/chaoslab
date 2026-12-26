@@ -162,6 +162,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == creditStallScenario {
 		return r.executeCreditStall(ctx)
 	}
+	if r.cfg.Scenario == slowConsumerScenario {
+		return r.executeSlowConsumer(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

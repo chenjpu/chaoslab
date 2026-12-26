@@ -339,6 +339,13 @@ func (r *Runner) setup(ctx context.Context) error {
 			"rules": describeFlowRules(rules),
 		})
 	}
+	if r.cfg.Scenario == slowConsumerScenario {
+		rules := r.slowConsumerRules()
+		proxy.SetFrameFaults(rules)
+		r.event("setup", "frame-faults", "slow-consumer rules installed", map[string]any{
+			"rules": describeFlowRules(rules),
+		})
+	}
 	if len(r.cfg.FrameFaults) > 0 {
 		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
 		for _, spec := range r.cfg.FrameFaults {

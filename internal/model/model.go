@@ -30,6 +30,8 @@ const (
 	LevelLateFrame = "late-frame"
 	// LevelCreditStall is the targeted credit-loss/delay profile.
 	LevelCreditStall = "credit-stall"
+	// LevelSlowConsumer is the targeted queue/pool overflow profile.
+	LevelSlowConsumer = "slow-consumer"
 )
 
 // Call outcomes recorded in the ledger.
@@ -76,42 +78,43 @@ type Config struct {
 // client observed rather than what the harness expected: the oracle compares
 // the expectation fields against the observed fields later.
 type CallRecord struct {
-	ID              string    `json:"id"`
-	Seed            uint64    `json:"seed"`
-	Phase           string    `json:"phase"`
-	Service         string    `json:"service"`
-	Procedure       string    `json:"procedure"`
-	Method          string    `json:"method"`
-	Shape           string    `json:"shape"`
-	Behavior        string    `json:"behavior"`
-	StartedAt       time.Time `json:"started_at"`
-	EndedAt         time.Time `json:"ended_at"`
-	StartedUnixMS   int64     `json:"started_unix_ms"`
-	EndedUnixMS     int64     `json:"ended_unix_ms"`
-	DurationMS      float64   `json:"duration_ms"`
-	Outcome         string    `json:"outcome"`
-	ExpectedCode    string    `json:"expected_code,omitempty"`
-	ErrorCode       string    `json:"error_code,omitempty"`
-	ErrorMessage    string    `json:"error_message,omitempty"`
-	ErrorDetail     string    `json:"error_detail,omitempty"`
-	EscapedPanic    string    `json:"escaped_panic,omitempty"`
-	ProtocolNote    string    `json:"protocol_note,omitempty"`
-	StreamCount     int       `json:"stream_count"`
-	SentMessages    int       `json:"sent_messages"`
-	ReceivedMessage int       `json:"received_messages"`
-	ExpectedMessage int       `json:"expected_messages"`
-	PayloadBytes    int       `json:"payload_bytes"`
-	MaxMessageBytes int       `json:"max_message_bytes"`
-	DigestExpected  string    `json:"digest_expected,omitempty"`
-	DigestReceived  string    `json:"digest_received,omitempty"`
-	Nonce           string    `json:"nonce"`
-	MetaHeaderGot   string    `json:"meta_header_got,omitempty"`
-	MetaTrailerGot  string    `json:"meta_trailer_got,omitempty"`
-	ExpectNoHeader  bool      `json:"expect_no_header,omitempty"`
-	ExpectNoTrailer bool      `json:"expect_no_trailer,omitempty"`
-	FaultsAtStart   []string  `json:"faults_at_start,omitempty"`
-	FaultsAtEnd     []string  `json:"faults_at_end,omitempty"`
-	Recovery        bool      `json:"recovery,omitempty"`
+	ID                    string    `json:"id"`
+	Seed                  uint64    `json:"seed"`
+	Phase                 string    `json:"phase"`
+	Service               string    `json:"service"`
+	Procedure             string    `json:"procedure"`
+	Method                string    `json:"method"`
+	Shape                 string    `json:"shape"`
+	Behavior              string    `json:"behavior"`
+	StartedAt             time.Time `json:"started_at"`
+	EndedAt               time.Time `json:"ended_at"`
+	StartedUnixMS         int64     `json:"started_unix_ms"`
+	EndedUnixMS           int64     `json:"ended_unix_ms"`
+	DurationMS            float64   `json:"duration_ms"`
+	Outcome               string    `json:"outcome"`
+	ExpectedCode          string    `json:"expected_code,omitempty"`
+	ExpectedErrorContains string    `json:"expected_error_contains,omitempty"`
+	ErrorCode             string    `json:"error_code,omitempty"`
+	ErrorMessage          string    `json:"error_message,omitempty"`
+	ErrorDetail           string    `json:"error_detail,omitempty"`
+	EscapedPanic          string    `json:"escaped_panic,omitempty"`
+	ProtocolNote          string    `json:"protocol_note,omitempty"`
+	StreamCount           int       `json:"stream_count"`
+	SentMessages          int       `json:"sent_messages"`
+	ReceivedMessage       int       `json:"received_messages"`
+	ExpectedMessage       int       `json:"expected_messages"`
+	PayloadBytes          int       `json:"payload_bytes"`
+	MaxMessageBytes       int       `json:"max_message_bytes"`
+	DigestExpected        string    `json:"digest_expected,omitempty"`
+	DigestReceived        string    `json:"digest_received,omitempty"`
+	Nonce                 string    `json:"nonce"`
+	MetaHeaderGot         string    `json:"meta_header_got,omitempty"`
+	MetaTrailerGot        string    `json:"meta_trailer_got,omitempty"`
+	ExpectNoHeader        bool      `json:"expect_no_header,omitempty"`
+	ExpectNoTrailer       bool      `json:"expect_no_trailer,omitempty"`
+	FaultsAtStart         []string  `json:"faults_at_start,omitempty"`
+	FaultsAtEnd           []string  `json:"faults_at_end,omitempty"`
+	Recovery              bool      `json:"recovery,omitempty"`
 }
 
 // FaultWindow records one injected fault, including the restore time so the

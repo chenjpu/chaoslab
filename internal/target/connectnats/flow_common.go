@@ -109,6 +109,8 @@ func (r *Runner) invokeFlowVariant(ctx context.Context, method *MethodDef, plan 
 	switch plan.FlowVariant {
 	case "credit-ping-progress", "credit-delay-progress", "bidi-credit-batch":
 		return r.invokeCreditFlowVariant(ctx, method, plan)
+	case "slow-stream-overflow", "slow-pool-drop":
+		return r.invokeSlowFlowVariant(ctx, method, plan)
 	default:
 		return invokeResult{err: fmt.Errorf("unknown flow variant %q", plan.FlowVariant)}
 	}

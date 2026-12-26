@@ -243,6 +243,12 @@ func evaluateCall(
 
 	if call.ExpectedCode != "" {
 		if call.ErrorCode == call.ExpectedCode {
+			if call.ExpectedErrorContains != "" && !strings.Contains(call.ErrorMessage, call.ExpectedErrorContains) {
+				v := base
+				v.Rule = "error-message-mismatch"
+				v.Message = fmt.Sprintf("error %q message %q does not contain %q", call.ErrorCode, call.ErrorMessage, call.ExpectedErrorContains)
+				addBoth(v)
+			}
 			if call.Behavior == model.BehaviorFail {
 				wantDetail := "chaos-detail:" + call.ID
 				if call.ErrorDetail != wantDetail {
