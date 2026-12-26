@@ -38,6 +38,8 @@ const (
 	LevelCancelLoss = "cancel-loss"
 	// LevelCallbackPanic is the targeted user hook panic boundary profile.
 	LevelCallbackPanic = "callback-panic"
+	// LevelProtocolAdversarial is the targeted malformed/forged frame profile.
+	LevelProtocolAdversarial = "protocol-adversarial"
 )
 
 // Call outcomes recorded in the ledger.
@@ -106,6 +108,7 @@ type CallRecord struct {
 	Outcome               string    `json:"outcome"`
 	ExpectedCode          string    `json:"expected_code,omitempty"`
 	ExpectedErrorContains string    `json:"expected_error_contains,omitempty"`
+	ExpectedErrorEmpty    bool      `json:"expected_error_empty,omitempty"`
 	ErrorCode             string    `json:"error_code,omitempty"`
 	ErrorMessage          string    `json:"error_message,omitempty"`
 	ErrorDetail           string    `json:"error_detail,omitempty"`

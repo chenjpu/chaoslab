@@ -134,6 +134,32 @@ func TestExpectedErrorMessageContains(t *testing.T) {
 	}
 }
 
+func TestExpectedErrorMessageEmptyAfterDowngrade(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0, "invalid_argument")
+	call.ExpectedCode = "invalid_argument"
+	call.ExpectedErrorEmpty = true
+	call.ErrorMessage = "procedure too long survived downgrade"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "error-message-not-empty") != 1 ||
+		countRule(report.Lenient, "error-message-not-empty") != 1 {
+		t.Fatalf("missing error-message-not-empty: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	call.ErrorMessage = ""
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("empty downgraded message still reported: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
 func TestLateMetadataExpectationViolations(t *testing.T) {
 	t0 := baseTime()
 	call := failingCall(t0, "canceled")
