@@ -153,6 +153,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if r.cfg.Scenario == openingCancelScenario {
+		return r.executeOpeningCancel(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

@@ -24,6 +24,8 @@ const (
 	LevelLight = "light"
 	LevelHeavy = "heavy"
 	LevelBurst = "burst"
+	// LevelOpeningCancel is the targeted opening-handshake cancellation profile.
+	LevelOpeningCancel = "opening-cancel"
 )
 
 // Call outcomes recorded in the ledger.

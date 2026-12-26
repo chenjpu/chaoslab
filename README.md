@@ -56,7 +56,10 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `smoke` | 20s | 6 | 5 | 小 payload（≤1 KiB），流 1–6 条，用于快速验证 |
 | `light` | 60s | 5–20 | 5–10 | payload ≤4 KiB，流 1–8 条（含 0 条流），默认全部当前故障 |
 | `heavy` | 5m | 64–256 | 5–10 | payload 0–257 KiB 为主并夹杂 2% 的 1 MiB；流 10–200 条、payload ≤2 KiB |
+| `opening-cancel` | 10s | 8 | 5 | 定向 opening 握手取消：延迟 `server->client` 的 `ready`，循环覆盖阻塞 Receive/Send、Close、deadline、Transport.Close/Shutdown |
 | `burst` | — | — | — | 保留，尚未实现 |
+
+`opening-cancel` 是定向场景：setup 通过帧级规则只延迟 `server -> client` 的 `ready` 50ms；worker 按 seed 轮转 8 种终止变体（`receive-ctx-cancel` / `receive-close` / `receive-deadline` / `send-ctx-cancel` / `send-close` / `send-deadline` / `transport-close` / `transport-shutdown`），`Receive` 变体走 server-stream 100 条消息的 `Count`，`Send` 变体走 client-stream `Collect` 的第二次 `Send`，Transport 变体为每次调用创建独立连接/Transport 后执行 `Close` 或 2s 限时 `Shutdown`。每个调用记录期望码（`canceled` / `deadline_exceeded`），oracle 校验错误码、服务端 cancel/流排空、metrics 生命周期、micro 发现与资源基线；worker 按 `2 × readyDelay × workers` 节流，避免共享连接上延迟的 `ready` 排队超过宽限期。该场景管理自己的故障注入，省略或传 `--faults none`，不能同时指定 `--faults` 或 `--frame-faults`。
 
 拓扑由 seed 决定：每个服务都有 4 个基础 RPC 形态——`Ping`（unary）、`Collect`（client-stream）、`Count`（server-stream）、`Echo`（bidi）——并附加 `Fail`/`Panic`/`Slow`/`IgnoreCtx` 失败行为方法（`svc01` 始终包含全部四种，其它服务由 seed 选子集）。主 mount 启用 `WithMicroDiscovery` 并挂载全部服务；另外 1–2 个服务挂到非 micro 的 replica mount 上共享默认 queue group。最后一个服务的 discovery 身份覆盖 name/version/metadata。
 

@@ -24,12 +24,13 @@ import (
 )
 
 const (
-	oneMiB        = 1 << 20
-	heavyBigMax   = 257 << 10
-	burstReserved = "burst"
-	lightScenario = "light"
-	smokeScenario = "smoke"
-	heavyScenario = "heavy"
+	oneMiB                = 1 << 20
+	heavyBigMax           = 257 << 10
+	burstReserved         = "burst"
+	lightScenario         = "light"
+	smokeScenario         = "smoke"
+	heavyScenario         = "heavy"
+	openingCancelScenario = "opening-cancel"
 )
 
 // workloadProfile is the per-level payload and stream mix.
@@ -74,6 +75,13 @@ var profiles = map[string]workloadProfile{
 		zeroStreamPermille: 20,
 		specialPermille:    50,
 	},
+	model.LevelOpeningCancel: {
+		name:             model.LevelOpeningCancel,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        2,
+	},
 }
 
 // ResolveConfig fills profile defaults and validates values. The zero FaultSet
@@ -89,10 +97,12 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelLight
 	case heavyScenario:
 		cfg.Level = model.LevelHeavy
+	case openingCancelScenario:
+		cfg.Level = model.LevelOpeningCancel
 	case burstReserved:
 		return cfg, fmt.Errorf("scenario %q is reserved and not implemented in this slice", cfg.Scenario)
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, or heavy)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, or opening-cancel)", cfg.Scenario)
 	}
 	if _, ok := profiles[cfg.Level]; !ok {
 		return cfg, fmt.Errorf("unsupported level %q", cfg.Level)
@@ -106,6 +116,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
+		case model.LevelOpeningCancel:
+			cfg.Duration = 10 * time.Second
 		}
 	}
 	if cfg.Duration < 5*time.Second {
@@ -119,6 +131,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = r.Range(5, 20)
 		case model.LevelHeavy:
 			cfg.Workers = r.Range(64, 256)
+		case model.LevelOpeningCancel:
+			cfg.Workers = 8
 		}
 	}
 	if cfg.Workers < 1 || cfg.Workers > 2048 {
@@ -126,7 +140,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	}
 	if cfg.Services == 0 {
 		switch cfg.Level {
-		case model.LevelSmoke:
+		case model.LevelSmoke, model.LevelOpeningCancel:
 			cfg.Services = 5
 		default:
 			cfg.Services = r.Range(5, 10)
@@ -137,7 +151,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	}
 	if cfg.CallTimeout == 0 {
 		switch cfg.Level {
-		case model.LevelSmoke, model.LevelLight:
+		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -154,14 +168,26 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 2 * time.Second
 		case model.LevelHeavy:
 			cfg.Settle = 3 * time.Second
+		case model.LevelOpeningCancel:
+			cfg.Settle = 1 * time.Second
 		}
 	}
 	if cfg.FaultSet == nil {
 		switch cfg.Level {
 		case model.LevelSmoke:
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
+		case model.LevelOpeningCancel:
+			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
+		}
+	}
+	if cfg.Scenario == openingCancelScenario {
+		if len(cfg.FaultSet) > 0 {
+			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
+		}
+		if len(cfg.FrameFaults) > 0 {
+			return cfg, fmt.Errorf("scenario %q manages its own frame faults; omit --frame-faults", cfg.Scenario)
 		}
 	}
 	for _, kind := range cfg.FaultSet {

@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy (default "light")
+  --scenario       smoke | light | heavy | opening-cancel (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -55,6 +55,9 @@ Faults:
   proxy-bandwidth, proxy-cut, proxy-flap,
   nats-kill, nats-stop, max-payload, service-shutdown,
   client-cancel, client-restart, client-shutdown
+
+Targeted scenario opening-cancel manages its own protocol-frame fault and
+rejects --faults / --frame-faults overrides.
 
 A missing bin/nats-server(.exe) is an error; set CHAOS_NATS_SERVER to use another binary.
 `
@@ -84,6 +87,7 @@ func list() {
 	fmt.Println("  smoke   quick validation; default 20s, 6 workers, 5 services, proxy-delay + service-shutdown")
 	fmt.Println("  light   default 60s, 5-20 workers, 5-10 services, all default faults")
 	fmt.Println("  heavy   default 5m, 64-256 workers, 5-10 services, larger payloads and streams, all faults")
+	fmt.Println("  opening-cancel targeted opening-handshake cancellations; default 10s, 8 workers, 5 services")
 	fmt.Println("  burst   reserved (not implemented in this slice)")
 	fmt.Println()
 	fmt.Println("Faults:")

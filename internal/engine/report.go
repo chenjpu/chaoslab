@@ -60,6 +60,9 @@ func RenderReport(s model.Summary) string {
 	line("- Call timeout: `%s`", s.Config.CallTimeout)
 	line("- Settle: `%s`", s.Config.Settle)
 	line("- Configured faults: `%s`", formatFaultSet(s.Config.FaultSet))
+	if len(s.Config.FrameFaults) > 0 {
+		line("- Configured frame faults: `%s`", strings.Join(s.Config.FrameFaults, " ; "))
+	}
 	line("")
 
 	line("## Fault windows")
@@ -187,6 +190,9 @@ func reproduceCommand(s model.Summary) string {
 		fmt.Fprintf(&b, " --settle %s", s.Config.Settle)
 	}
 	fmt.Fprintf(&b, " --faults %s", formatFaultSet(s.Config.FaultSet))
+	if len(s.Config.FrameFaults) > 0 {
+		fmt.Fprintf(&b, " --frame-faults '%s'", strings.Join(s.Config.FrameFaults, ";"))
+	}
 	return b.String()
 }
 
