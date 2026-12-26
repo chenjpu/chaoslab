@@ -1,10 +1,11 @@
 # F-006：一元服务忽略 `WithMaxCallDuration` 到期，handler 迟到 `Send` 仍返回成功
 
 - **状态**：已修复（`connectnats-go` PR #19 / commit `1a6ecf8` / ADR-102）
+- **分类**：bug（边界正确性，受触发前提限制）
 - **发现方式**：`chaoslab` #18 生命周期探针；最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestUnaryMaxCallDurationRejectsLateSend`
 - **影响版本**：`github.com/chenjpu/connectnats` commit `afcb262`（修复前 `main`，含 F-003/F-004/F-005 修复）
 - **规范/契约依据**：`connectnats-go/docs/design.md` §8.3（`WithMaxCallDuration` 同时作用于一元调用；超时走 `deadline_exceeded`）、`docs/stream-lifecycle.md`、ADR-040、ADR-102
-- **严重度**：中高。服务端声明了调用总时长上限，但一元路径在 handler 于上限后 `Send` 时仍发布成功响应：客户端可能收到成功（无自己 deadline 或 deadline 更长），handler 在过期后返回 nil 还会被误报为 `Unimplemented`（零消息）。帧式路径无此问题。
+- **严重度**：中低（边界正确性）。服务端声明了调用总时长上限，但一元路径在 handler 于上限后 `Send` 时仍发布成功响应：客户端可能收到成功（无自己 deadline 或 deadline 更长），handler 在过期后返回 nil 还会被误报为 `Unimplemented`（零消息）。帧式路径无此问题；触发前提是 handler 超过上限仍发送或过期后返回 nil。
 
 ---
 

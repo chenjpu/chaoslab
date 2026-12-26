@@ -1,6 +1,7 @@
 # F-003：帧式调用在 context 已取消/已过期后仍发布 `open`，服务端 handler 被启动
 
 - **状态**：已修复（`connectnats-go` PR #17 / commit `ef2b008` / ADR-100）
+- **分类**：bug（运行时缺陷）
 - **发现方式**：`chaoslab` #18 选项/生命周期探针；最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestPrecanceledFrameCallDoesNotStartHandler`
 - **影响版本**：`github.com/chenjpu/connectnats` commit `1b31d65`（修复前 `main`）
 - **规范/契约依据**：`connectnats-go/docs/design.md` §5.4（首次 `Send`/`SendHeaders`/`Receive` 发布 `open` 的操作语义）、`docs/protocol.md` §12.1（本地终态）、ADR-100

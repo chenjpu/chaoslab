@@ -298,6 +298,30 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `--seed 3 --duration 5s --workers 2 --services 5`：196 calls，18 个 variant 各 10–12 次，handlers 156/156，active=0，Live=0，PASS；缺少服务的 variant 自动跳过。
 - 开发期实跑暴露并修正：reorder/delay 共享 pipe 并发冲刷（串行执行）、帧级规则 Count 全局耗尽（PerStreamCount）、`headers-after-first-msg` 需用 reorder 而非阻塞整条 pipe 的 delay、`msg-before-ready` 改走 bidi 首条回显、重复首条响应会先触发 metadata 封口（改为复制第二条 msg）、服务端 `Connect-Stream` 缺失文案与 bidi 批量 Send 遇 early-end 的 `io.EOF` 需要再 `Receive` 取终态错误、`server-reject-downgrade` 需要把 `max_payload` 降到 4096 并用约 2.5 KiB procedure 才能同时保证请求可送达且拒绝帧触发降级。
 
+## ADR-CL-023 Finding 分类与准入规则
+
+**状态**：已采纳
+
+**背景**：#18 的探针在短时间内产出多条 `F-NNN`，其中既有 F-001/F-002/F-003 这类有明确运行时影响的缺陷，也有 F-004/F-005 这类只有注册非法/保留名自定义 codec/compressor 才触发的构造期校验缺口，以及需要 handler 在上限后仍发送才触发的 F-006 边界问题。若把 `F-NNN` 等同于 bug，会诱导“为了抓 bug 而抓 bug”，把低价值配置校验包装成运行时缺陷；需要把分类、准入和严重度规则固化到仓库文档，并在 finding 元数据与主 README 强制执行。
+
+**决策**：
+
+1. **四类分类**：`bug`（文档化用法/合法配置/契约内 handler 或对端下产生用户可观察错误结果，或异常对端仅凭网络输入触发正确性/资源/安全问题，或库显式承诺的服务端边界未兑现且客户端可观察）；`hardening`（仅非法/极端/反直觉配置、错误 hook 命名等才可达，实质为构造期校验加固）；`known-boundary`（已有文档/ADR 明确声明的限制或取舍）；`harness`（chaoslab 自身场景/代理/oracle 缺陷，不是目标库问题）。只有 `bug` 计入 bug 数；`hardening` 保留 `F-NNN` 仅用于追溯。
+2. **bug 准入检查**：必须有真实可观察影响（错误响应/错误码、重复执行或副作用、取消/终止丢失、挂起、资源泄漏/耗尽、错路由/串话、恢复失败、安全边界失效）；必须在文档化用法、合法配置、契约内对端/handler 或异常网络输入下可达；不得与既有 known boundary 重复；必须给出固定版本、最小复现与修复前实际输出；同一根因不拆多个 finding；必须写明触发前提（如需要 handler 忽略 ctx），前提苛刻时降低严重度并明确说明。
+3. **严重度口径**：高=默认配置下协议 MUST/资源上界破坏、handler 长时间滞留/槽耗尽/副作用/健康调用失败；中=非默认但文档推荐的选项组合下错误结果且恢复可用；中低/低=需要 handler 违反契约、异常对端或罕见配置前提的边界问题，以及 hardening 加固。
+4. **文档落地**：新增 `docs/findings/README.md` 作为分类与准入规则、严重度、当前登记表与新 finding 格式的唯一入口；每个 `docs/findings/F-*.md` 开头必须写 `分类` 与 `严重度`；`README.md` 的「已知 finding 与加固项」列表显示分类；历史编号不重排、不删除，分类字段决定是否计入 bug 数。
+5. **当前重分类**：F-001/F-002/F-003 保持 `bug`（高/高/中高）；F-004/F-005 从“严重度中”调整为 `hardening`（低），不计入运行时 bug finding；F-006 标为 `bug（边界正确性）`、严重度中低（需 handler 超过上限仍 Send 或过期返回 nil 才触发）；`max_subscriptions` 静默放行 P1-01、`Shutdown` 不排空、`Transport.Close` 无超时、C6 锁内发布等维持 `known-boundary`，不重复登记为 finding。
+
+**证据**：`docs/findings/README.md` 记录完整分类表、准入检查、严重度、当前登记与格式；`README.md` 已知 finding 列表已按分类标注；F-001 ～ F-006 文档已写入分类与调整后的严重度。
+
+**已否决**：
+
+- **把 `F-NNN` 数量当作 bug 数**：会让只接受非法自定义 hook 名称的构造期校验与运行时正确性问题同权，扭曲后续投入方向。
+- **删除或重排 F-004/F-005 的编号**：历史 PR/文档引用需要可追溯；保留编号并标 `hardening` 更诚实。
+- **把所有边界问题都归为 `hardening`**：F-006 能导致客户端收到迟到的成功响应，属于边界正确性问题，应按 `bug` 记录并写明触发前提与中低严重度；只有非法配置才可达的才是 hardening。
+
+**后果与复查条件**：新增 finding 必须先过分类与准入检查，hardening 不再计入 bug 成果；若后续发现新的运行时问题仍按 bug 正常开 finding/repro/修复 PR。分类定义或 `known-boundary` 清单变化时，同步 `docs/findings/README.md`、主 README 与受影响 finding 元数据。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

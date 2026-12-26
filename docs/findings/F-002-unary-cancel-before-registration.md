@@ -1,6 +1,7 @@
 # F-002：一元请求后立即取消时，取消广播先于注册到达被丢弃，服务端 handler 与并发槽滞留
 
 - **状态**：已修复（`connectnats-go` PR #16 / commit `e9c1c43` / ADR-099）
+- **分类**：bug（运行时缺陷）
 - **发现方式**：`chaoslab` 一元取消分发竞态压力探针；最小复现位于 `repro/unarycancel/repro_test.go`
 - **影响版本**：`github.com/chenjpu/connectnats` commit `fc1353a`（修复前 `main`）
 - **规范/契约依据**：`connectnats-go/docs/protocol.md` §13.3（一元取消广播与未知 streamID 规则）、`docs/design.md` §5.7/§6.2、`docs/stream-lifecycle.md` §2/§4、ADR-074、ADR-099

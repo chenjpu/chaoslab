@@ -169,14 +169,16 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 
 `schema` 定义见 `internal/model/model.go`。
 
-## 已知 finding
+## 已知 finding 与加固项
 
-- [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
-- [F-002](docs/findings/F-002-unary-cancel-before-registration.md)（**已修复**，`connectnats-go` PR #16 / `e9c1c43` / ADR-099）：一元请求发出后立即取消时，取消广播可在服务端先于 `registerUnary` 命中而被当作未知 streamID 丢弃，handler 与并发槽在没有 deadline 时永久滞留到 `Shutdown`。最小复现位于 `repro/unarycancel/repro_test.go`，设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/unarycancel -v -count=1` 可作回归检查；修复前记录 100 次中 32 个 handler 滞留（finding §3）。
-- [F-003](docs/findings/F-003-precanceled-frame-open-runs-handler.md)（**已修复**，`connectnats-go` PR #17 / `ef2b008` / ADR-100）：帧式调用在 context 已取消/已过期后首次 `Send` 仍可能因 `watchContext` 异步竞态发布 `open`，导致服务端 handler 已启动并产生副作用，调用方却收到 `Canceled`/`DeadlineExceeded`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestPrecanceledFrameCallDoesNotStartHandler`，设 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/optionmatrix -v -count=1` 可作回归检查。
-- [F-004](docs/findings/F-004-identity-compressor-breaks-framed-calls.md)（**已修复**，`connectnats-go` PR #18 / `61f3f8f` / ADR-101）：`WithCompressors` 接受保留名 `identity` 的压缩器，默认 identity 编码因此实际压缩并带 `Connect-Compressed: 1`，帧式调用全部以 `Internal` 失败，而一元路径静默成功。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestIdentityCompressorRejected`。
-- [F-005](docs/findings/F-005-non-token-codec-name-breaks-calls.md)（**已修复**，`connectnats-go` PR #18 / `61f3f8f` / ADR-101）：`WithCodecs` 接受非 token（含 CR/LF/空串/空格/逗号）codec 名称；`nats.go` 将 CR/LF 清洗为空格后对端看到不同名称，所有调用返回 `Unimplemented`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestNonTokenCodecNameRejected`。
-- [F-006](docs/findings/F-006-unary-deadline-late-response.md)（**已修复**，`connectnats-go` PR #19 / `1a6ecf8` / ADR-102）：一元服务端在 `WithMaxCallDuration` 到期后没有 watcher 或 `Send` 过期检查，handler 迟到 `Send` 仍向客户端返回成功，handler 过期后返回 nil 则误报 `Unimplemented`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestUnaryMaxCallDurationRejectsLateSend`。
+分类与准入规则见 [docs/findings/README.md](docs/findings/README.md)：`bug` 计入运行时缺陷，`hardening` 只是构造期校验加固，`known-boundary` 不重复登记；编号 `F-NNN` 仅用于追溯。当前 6 条中 4 条 `bug`（F-001/F-002/F-003/F-006，其中 F-006 为边界正确性）、2 条 `hardening`（F-004/F-005）。
+
+- [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**bug，高**；**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
+- [F-002](docs/findings/F-002-unary-cancel-before-registration.md)（**bug，高**；**已修复**，`connectnats-go` PR #16 / `e9c1c43` / ADR-099）：一元请求发出后立即取消时，取消广播可在服务端先于 `registerUnary` 命中而被当作未知 streamID 丢弃，handler 与并发槽在没有 deadline 时永久滞留到 `Shutdown`。最小复现位于 `repro/unarycancel/repro_test.go`，设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/unarycancel -v -count=1` 可作回归检查；修复前记录 100 次中 32 个 handler 滞留（finding §3）。
+- [F-003](docs/findings/F-003-precanceled-frame-open-runs-handler.md)（**bug，中高**；**已修复**，`connectnats-go` PR #17 / `ef2b008` / ADR-100）：帧式调用在 context 已取消/已过期后首次 `Send` 仍可能因 `watchContext` 异步竞态发布 `open`，导致服务端 handler 已启动并产生副作用，调用方却收到 `Canceled`/`DeadlineExceeded`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestPrecanceledFrameCallDoesNotStartHandler`，设 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/optionmatrix -v -count=1` 可作回归检查。
+- [F-004](docs/findings/F-004-identity-compressor-breaks-framed-calls.md)（**hardening，低**；**已修复**，`connectnats-go` PR #18 / `61f3f8f` / ADR-101）：`WithCompressors` 接受保留名 `identity` 的压缩器，默认 identity 编码因此实际压缩并带 `Connect-Compressed: 1`，帧式调用全部以 `Internal` 失败，而一元路径静默成功。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestIdentityCompressorRejected`。
+- [F-005](docs/findings/F-005-non-token-codec-name-breaks-calls.md)（**hardening，低**；**已修复**，`connectnats-go` PR #18 / `61f3f8f` / ADR-101）：`WithCodecs` 接受非 token（含 CR/LF/空串/空格/逗号）codec 名称；`nats.go` 将 CR/LF 清洗为空格后对端看到不同名称，所有调用返回 `Unimplemented`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestNonTokenCodecNameRejected`。
+- [F-006](docs/findings/F-006-unary-deadline-late-response.md)（**bug（边界），中低**；**已修复**，`connectnats-go` PR #19 / `1a6ecf8` / ADR-102）：一元服务端在 `WithMaxCallDuration` 到期后没有 watcher 或 `Send` 过期检查，handler 迟到 `Send` 仍向客户端返回成功，handler 过期后返回 nil 则误报 `Unimplemented`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestUnaryMaxCallDurationRejectsLateSend`。
 
 ## 与 trustlab 的分工
 

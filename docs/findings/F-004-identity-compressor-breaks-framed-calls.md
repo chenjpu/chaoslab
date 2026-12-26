@@ -1,10 +1,11 @@
 # F-004：压缩器占用保留名 `identity` 时，帧式调用全部以 `Internal` 失败而一元静默成功
 
 - **状态**：已修复（`connectnats-go` PR #18 / commit `61f3f8f` / ADR-101）
+- **分类**：hardening（构造期校验加固，不计入运行时 bug finding）
 - **发现方式**：`chaoslab` #18 选项矩阵探针；最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestIdentityCompressorRejected`
 - **影响版本**：`github.com/chenjpu/connectnats` commit `1b31d65`（修复前 `main`）
 - **规范/契约依据**：`connectnats-go/docs/protocol.md` §5.4（`identity` 表示不压缩；`Connect-Compressed: 1` 与 identity 同时出现按 `Internal`）、`docs/design.md` 帧编码协商、ADR-101
-- **严重度**：中。属于构造期校验缺口：非法配置被接受后，所有帧式调用在首次 `open` 处失败；一元路径则使用自定义压缩器并成功，造成同一配置下的路径不一致和协议语义违背。
+- **严重度**：低（hardening）。属于构造期校验缺口：仅当用户注册名为保留名 `identity` 的自定义压缩器时触发；修复前所有帧式调用在首次 `open` 处失败，一元路径则使用自定义压缩器并成功，造成同一配置下的路径不一致和协议语义违背。
 
 ---
 
