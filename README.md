@@ -153,6 +153,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 ## 已知 finding
 
 - [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
+- [F-002](docs/findings/F-002-unary-cancel-before-registration.md)（**已修复**，`connectnats-go` PR #16 / `e9c1c43` / ADR-099）：一元请求发出后立即取消时，取消广播可在服务端先于 `registerUnary` 命中而被当作未知 streamID 丢弃，handler 与并发槽在没有 deadline 时永久滞留到 `Shutdown`。最小复现位于 `repro/unarycancel/repro_test.go`，设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/unarycancel -v -count=1` 可作回归检查；修复前记录 100 次中 32 个 handler 滞留（finding §3）。
 
 ## 与 trustlab 的分工
 
