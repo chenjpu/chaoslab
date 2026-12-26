@@ -171,7 +171,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 
 ## 已知 finding 与加固项
 
-分类与准入规则见 [docs/findings/README.md](docs/findings/README.md)：`bug` 计入运行时缺陷，`hardening` 只是构造期校验加固，`known-boundary` 不重复登记；编号 `F-NNN` 仅用于追溯。当前 8 条中 6 条 `bug`（F-001/F-002/F-003/F-006/F-007/F-008，其中 F-006/F-007/F-008 为边界正确性）、2 条 `hardening`（F-004/F-005）。
+分类与准入规则见 [docs/findings/README.md](docs/findings/README.md)：`bug` 计入运行时缺陷，`hardening` 只是构造期校验加固，`known-boundary` 不重复登记；编号 `F-NNN` 仅用于追溯。当前 9 条中 7 条 `bug`（F-001/F-002/F-003/F-006/F-007/F-008/F-009，其中 F-006/F-007/F-008/F-009 为边界正确性）、2 条 `hardening`（F-004/F-005）。
 
 - [F-001](docs/findings/F-001-opening-cancel-receive-drops-ready.md)（**bug，高**；**已修复**，`connectnats-go` `9bf54d3` / ADR-096）：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 `protocol.md` §10.5 宽限期。最小复现位于 `repro/openingcancel/repro_test.go`，默认被 `go test ./...` 跳过；设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/openingcancel -v -count=1` 可作修复后回归检查。修复验证与重跑结果见 finding §6。
 - [F-002](docs/findings/F-002-unary-cancel-before-registration.md)（**bug，高**；**已修复**，`connectnats-go` PR #16 / `e9c1c43` / ADR-099）：一元请求发出后立即取消时，取消广播可在服务端先于 `registerUnary` 命中而被当作未知 streamID 丢弃，handler 与并发槽在没有 deadline 时永久滞留到 `Shutdown`。最小复现位于 `repro/unarycancel/repro_test.go`，设置 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/unarycancel -v -count=1` 可作回归检查；修复前记录 100 次中 32 个 handler 滞留（finding §3）。
@@ -181,6 +181,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - [F-006](docs/findings/F-006-unary-deadline-late-response.md)（**bug（边界），中低**；**已修复**，`connectnats-go` PR #19 / `1a6ecf8` / ADR-102）：一元服务端在 `WithMaxCallDuration` 到期后没有 watcher 或 `Send` 过期检查，handler 迟到 `Send` 仍向客户端返回成功，handler 过期后返回 nil 则误报 `Unimplemented`。最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestUnaryMaxCallDurationRejectsLateSend`。
 - [F-007](docs/findings/F-007-unary-error-response-header-lost.md)（**bug，中低**；**已修复**，`connectnats-go` PR #20 / `22c6d1c` / ADR-103）：一元 handler 在错误响应上设置的 `CallInfo.ResponseHeader` 已由服务端写入 `Connect-Res-*`，但客户端错误分支只解码 trailer，调用方读到空的 `ResponseHeader`；默认配置、文档化用法即可触发。最小复现位于 `repro/unaryerrormeta/repro_test.go` 的 `TestUnaryErrorResponseHeaderReachesClient`。
 - [F-008](docs/findings/F-008-empty-payload-skips-codec.md)（**bug，中低**；**已修复**，`connectnats-go` PR #21 / `83ad0ba` / ADR-104）：服务端一元/帧式 `Receive` 对零长度请求 payload 跳过 `codec.UnmarshalRead`，`Connect-Codec: json` 加空正文的异常请求进入 handler 得到零值消息甚至成功响应，而不是 `InvalidArgument`；帧式空 `msg` 帧同样。最小复现位于 `repro/emptyjson/repro_test.go` 的 `TestEmptyJSONRequestIsRejected`。
+- [F-009](docs/findings/F-009-unary-error-body-metadata-ignored.md)（**bug，中低**；**已修复**，`connectnats-go` PR #22 / `a921d0e` / ADR-105）：一元错误响应正文的 end-stream `metadata` trailer 被丢弃、正文解码错误被忽略；按 §7 在错误正文带 trailer 的对端调用方读到空 `ResponseTrailer`，非法 metadata 值被 header 状态掩盖而非 `InvalidArgument`。最小复现位于 `repro/unaryerrorbody/repro_test.go` 的 `TestUnaryErrorBodyMetadataReachesTrailer`。
 
 ## 与 trustlab 的分工
 
