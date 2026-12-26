@@ -79,6 +79,22 @@ func RenderReport(s model.Summary) string {
 	}
 	line("")
 
+	line("## Known connection-loss boundaries")
+	line("")
+	if len(s.Oracle.KnownBoundaries) == 0 {
+		line("None.")
+	} else {
+		line("| Kind | Side | Procedure | Stream | Call | Client code | Faults | Age (ms) | Reason |")
+		line("| --- | --- | --- | --- | --- | --- | --- | ---: | --- |")
+		for _, boundary := range s.Oracle.KnownBoundaries {
+			line("| `%s` | `%s` | `%s` | `%s` | `%s` | `%s` | `%s` | %.1f | %s |",
+				boundary.Kind, boundary.Side, boundary.Procedure, boundary.StreamID,
+				boundary.CallID, boundary.ClientCode, strings.Join(boundary.Faults, ","),
+				boundary.AgeMS, mdCell(boundary.Reason))
+		}
+	}
+	line("")
+
 	line("## Oracle findings")
 	line("")
 	line("### Lenient")

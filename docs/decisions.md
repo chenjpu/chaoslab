@@ -257,6 +257,24 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - 短跑 `--seed 1 --duration 5s --workers 2 --services 5`：180 calls 全部 24 variant 命中，strict/lenient PASS；`go run -race` 同参数 170 calls PASS，无 data race。
 - 开发期首轮实跑暴露两个 harness 问题并修正：并发挂载共用服务子树/queue group 时请求可能落到只注册了别的 variant 方法的 Mount 导致 `Unimplemented`（改为每次调用唯一服务子树）；`StreamTracker.Live` 在回调执行前减计数导致 `client-logger-panic` 偶发误报回调未命中（改为等待回调计数后再断言）。
 
+## ADR-CL-021 连接丢失已知边界与真实流泄漏分类（#12）
+
+**状态**：已采纳
+
+#12 要求把连接丢失窗口导致的服务端 keepalive 滞留从真实流/handler 泄漏中分离，不能简单放宽 `streams-not-drained`。在 #13 的逐流 `live_streams`、handler 快照与 `CallRecord.StreamID` 基础上，`internal/oracle/oracle.go` 新增 `boundaryClassifier`，`model.OracleReport` 新增 `KnownBoundaries`/`BoundaryRecord`，`model.Summary` 新增 `known_boundary_count`，`internal/engine/report.go` 新增独立的 “Known connection-loss boundaries” 章节，CLI 摘要输出 `known-boundaries=<n>`。
+
+分类规则（三条件同时满足，缺一即真实违规）：
+1. 残留必须是服务端对象（`LiveStream.Server` 或活动 server handler）；
+2. 必须能通过 `StreamID`（或 handler 的 `CallID`/`StreamID`）关联到调用账本中的一条调用，且该调用 `outcome=error`、终态码属于连接丢失类 `{unavailable, deadline_exceeded, data_loss}`——显式 Transport 停止/协议错误的 `canceled`/`internal` 等不在此列；
+3. 该调用与至少一个连接丢失类故障窗口重叠（`proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload`，按 lenient 3s 故障后宽限判定）。
+
+命中后：服务端 live stream 记为 `connection-loss-stream`，活动 handler 记为 `connection-loss-handler`；记录带 side/procedure/stream_id/call_id/client_code/faults/age_ms/reason，在 early/late 快照间按对象去重，**不加入 strict/lenient findings**，因此已知边界不会让退出码失败但始终在 `summary.json` 与 `report.md` 可见。未命中对象继续走 #13 的逐流 `streams-not-drained`/`handler-not-exited`（strict 用 early 快照、lenient 用 late 快照）；客户端侧残留、没有调用账本/无重叠连接故障窗口的残留、以及显式停止残留均保持失败。保留原有错误码允许窗口判定与恢复探针严格要求。
+
+**证据**（Go 1.27.5，Windows）：
+- `internal/oracle/oracle_test.go` 新增 `TestConnectionLossBoundaryClassifiedSeparately`：验证连接丢失窗口内的服务端流+handler 归入两类 `KnownBoundaries` 且 strict/lenient 均 0；显式 `canceled` 残留仍报 `streams-not-drained` + `handler-not-exited` 且无边界记录；客户端侧残留仍失败；故障窗口外（超过 3s 宽限）的 `unavailable` 调用残留仍失败。
+- `internal/engine/report_test.go` 新增 `TestReportSeparatesKnownConnectionLossBoundaries`：验证 report 单列边界表及无非空边界时输出 `None.`。
+- `go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`light --seed 1 --duration 20s --workers 8 --services 5 --faults proxy-cut`（15,299 calls）与 `--faults nats-kill`（18,956 calls）strict/lenient PASS、known-boundaries=0。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

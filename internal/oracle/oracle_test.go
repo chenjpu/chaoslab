@@ -470,6 +470,128 @@ func TestStreamPairingHandlerAndCancelFixtures(t *testing.T) {
 	}
 }
 
+func TestConnectionLossBoundaryClassifiedSeparately(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0.Add(50*time.Millisecond), "unavailable")
+	call.ID = "call-loss"
+	call.StreamID = "stream-loss"
+	call.Procedure = "/svc01/Count"
+	call.EndedAt = t0.Add(150 * time.Millisecond)
+	faults := []model.FaultWindow{{
+		ID: "fault-01-proxy-cut", Kind: "proxy-cut",
+		StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	serverSnapshot := model.MetricsSnapshot{
+		CapturedAt: t0.Add(12 * time.Second),
+		Counts: []model.MetricCount{{
+			Side: "server:primary#g1", Procedure: call.Procedure, Started: 1, Ready: 1, Live: 1,
+		}},
+		LiveStreams: []model.LiveStream{{
+			Side: "server:primary#g1", Procedure: call.Procedure, StreamID: call.StreamID,
+			Server: true, Ready: true, StartedAt: t0, AgeMS: 12000,
+		}},
+	}
+	handlers := model.HandlerLifecycle{
+		Started: 1,
+		Active: []model.HandlerObservation{{
+			CallID: call.ID, Procedure: call.Procedure, StreamID: call.StreamID,
+			StartedAt: t0, AgeMS: 12000,
+		}},
+	}
+	report := Evaluate(Input{
+		Calls:                 []model.CallRecord{call},
+		Faults:                faults,
+		Early:                 serverSnapshot,
+		Late:                  serverSnapshot,
+		Handlers:              handlers,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("connection-loss boundary reported as violation: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if len(report.KnownBoundaries) != 2 {
+		t.Fatalf("known boundaries = %+v, want stream + handler", report.KnownBoundaries)
+	}
+	kinds := map[string]model.BoundaryRecord{}
+	for _, boundary := range report.KnownBoundaries {
+		kinds[boundary.Kind] = boundary
+		if boundary.CallID != call.ID || boundary.StreamID != call.StreamID ||
+			boundary.ClientCode != "unavailable" || len(boundary.Faults) != 1 || boundary.Faults[0] != "proxy-cut" {
+			t.Fatalf("boundary lacks attribution fields: %+v", boundary)
+		}
+	}
+	if _, ok := kinds["connection-loss-stream"]; !ok {
+		t.Fatalf("missing stream boundary: %+v", report.KnownBoundaries)
+	}
+	if _, ok := kinds["connection-loss-handler"]; !ok {
+		t.Fatalf("missing handler boundary: %+v", report.KnownBoundaries)
+	}
+
+	// An explicit transport stop (canceled, not a connection-loss code) stays a
+	// real violation even when a connection-loss fault overlaps.
+	explicitStop := call
+	explicitStop.ErrorCode = "canceled"
+	report = Evaluate(Input{
+		Calls:                 []model.CallRecord{explicitStop},
+		Faults:                faults,
+		Late:                  serverSnapshot,
+		Handlers:              handlers,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 {
+		t.Fatalf("explicit stop classified as connection-loss boundary: %+v", report.KnownBoundaries)
+	}
+	if countRule(report.Lenient, "streams-not-drained") != 1 || countRule(report.Lenient, "handler-not-exited") != 1 {
+		t.Fatalf("explicit stop residue not reported: %v", report.Lenient)
+	}
+
+	// A client-side leak is never a server connection-loss boundary.
+	clientSnapshot := serverSnapshot
+	clientSnapshot.LiveStreams = []model.LiveStream{{
+		Side: "client", Procedure: call.Procedure, StreamID: call.StreamID,
+		Server: false, StartedAt: t0, AgeMS: 12000,
+	}}
+	clientSnapshot.Counts = []model.MetricCount{{
+		Side: "client", Procedure: call.Procedure, Started: 1, Ready: 1, Live: 1,
+	}}
+	report = Evaluate(Input{
+		Calls:                 []model.CallRecord{call},
+		Faults:                faults,
+		Late:                  clientSnapshot,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Lenient, "streams-not-drained") != 1 {
+		t.Fatalf("client-side leak misclassified: boundaries=%+v findings=%v", report.KnownBoundaries, report.Lenient)
+	}
+
+	// A call that starts beyond the post-fault grace with no overlapping
+	// connection-loss window stays a real leak.
+	lateCall := call
+	lateCall.StartedAt = t0.Add(5 * time.Second)
+	lateCall.EndedAt = t0.Add(5*time.Second + 100*time.Millisecond)
+	report = Evaluate(Input{
+		Calls:                 []model.CallRecord{lateCall},
+		Faults:                faults,
+		Late:                  serverSnapshot,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Lenient, "streams-not-drained") != 1 {
+		t.Fatalf("out-of-window leak misclassified: boundaries=%+v findings=%v", report.KnownBoundaries, report.Lenient)
+	}
+}
+
 func TestExpectedErrorBehavior(t *testing.T) {
 	t0 := baseTime()
 	call := okCall(t0)

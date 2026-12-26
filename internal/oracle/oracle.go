@@ -104,15 +104,138 @@ func EvaluateObserved(in Input) model.OracleReport {
 		addStrict(v)
 		addLenient(v)
 	}
+	classifier := newBoundaryClassifier(in, func(rec model.BoundaryRecord) {
+		report.KnownBoundaries = append(report.KnownBoundaries, rec)
+	})
 
 	for _, call := range in.Calls {
 		evaluateCall(call, in.Faults, addStrict, addLenient, addBoth)
 	}
 	evaluateCancelChecks(in, addBoth)
-	evaluateHandlers(in, addBoth)
-	evaluateMetrics(in, addStrict, addLenient)
+	evaluateHandlers(in, classifier, addBoth)
+	evaluateMetrics(in, classifier, addStrict, addLenient)
 	evaluateMicro(in, addBoth)
 	return report
+}
+
+// boundaryClassifier separates known connection-loss residue from real stream
+// and handler leaks. A record is classified only when a server-side stream or
+// handler belongs to a call that ended with a connection-loss error code while
+// a connection-loss fault window overlapped the call; explicit stops, protocol
+// failures, and calls without an overlapping connection-loss fault stay real
+// violations.
+type boundaryClassifier struct {
+	callByStream map[string]model.CallRecord
+	callByID     map[string]model.CallRecord
+	faults       []model.FaultWindow
+	seen         map[string]bool
+	add          func(model.BoundaryRecord)
+}
+
+func newBoundaryClassifier(in Input, add func(model.BoundaryRecord)) *boundaryClassifier {
+	c := &boundaryClassifier{
+		callByStream: make(map[string]model.CallRecord, len(in.Calls)),
+		callByID:     make(map[string]model.CallRecord, len(in.Calls)),
+		faults:       in.Faults,
+		seen:         make(map[string]bool),
+		add:          add,
+	}
+	for _, call := range in.Calls {
+		c.callByID[call.ID] = call
+		if call.StreamID != "" {
+			c.callByStream[call.StreamID] = call
+		}
+	}
+	return c
+}
+
+func (c *boundaryClassifier) clientConnectionLoss(call model.CallRecord) ([]string, bool) {
+	if call.Outcome != model.OutcomeError {
+		return nil, false
+	}
+	switch call.ErrorCode {
+	case "unavailable", "deadline_exceeded", "data_loss":
+	default:
+		return nil, false
+	}
+	windows := overlappingFaults(call, c.faults, lenientPostFaultGrace)
+	seen := make(map[string]bool)
+	var kinds []string
+	for _, window := range windows {
+		if !model.ConnectionLossFaultKind(window.Kind) || seen[window.Kind] {
+			continue
+		}
+		seen[window.Kind] = true
+		kinds = append(kinds, window.Kind)
+	}
+	if len(kinds) == 0 {
+		return nil, false
+	}
+	sort.Strings(kinds)
+	return kinds, true
+}
+
+func (c *boundaryClassifier) classifyStream(live model.LiveStream) bool {
+	if c == nil || !live.Server || live.StreamID == "" {
+		return false
+	}
+	call, ok := c.callByStream[live.StreamID]
+	if !ok {
+		return false
+	}
+	faults, ok := c.clientConnectionLoss(call)
+	if !ok {
+		return false
+	}
+	key := "stream|" + live.Side + "|" + live.StreamID
+	if !c.seen[key] {
+		c.seen[key] = true
+		c.add(model.BoundaryRecord{
+			Kind:       "connection-loss-stream",
+			Side:       live.Side,
+			Procedure:  live.Procedure,
+			StreamID:   live.StreamID,
+			CallID:     call.ID,
+			ClientCode: call.ErrorCode,
+			Faults:     faults,
+			AgeMS:      live.AgeMS,
+			Reason:     "client call ended with a connection-loss code during a connection-loss fault; server stream awaits keepalive expiry or Shutdown",
+		})
+	}
+	return true
+}
+
+func (c *boundaryClassifier) classifyHandler(active model.HandlerObservation) bool {
+	if c == nil {
+		return false
+	}
+	call, ok := c.callByID[active.CallID]
+	if !ok && active.StreamID != "" {
+		call, ok = c.callByStream[active.StreamID]
+	}
+	if !ok {
+		return false
+	}
+	faults, ok := c.clientConnectionLoss(call)
+	if !ok {
+		return false
+	}
+	key := "handler|" + active.CallID + "|" + active.StreamID
+	if !c.seen[key] {
+		c.seen[key] = true
+		c.add(model.BoundaryRecord{
+			Kind:       "connection-loss-handler",
+			Side:       "server",
+			Procedure:  active.Procedure,
+			StreamID:   active.StreamID,
+			CallID:     active.CallID,
+			ClientCode: call.ErrorCode,
+			Faults:     faults,
+			AgeMS:      active.AgeMS,
+			Reason:     "server handler belongs to a call whose client ended with a connection-loss code during a connection-loss fault; handler awaits keepalive expiry or Shutdown",
+		})
+	}
+	return true
 }
 
 func evaluateCancelChecks(in Input, addBoth func(model.Violation)) {
@@ -156,9 +279,12 @@ func evaluateCancelChecks(in Input, addBoth func(model.Violation)) {
 	}
 }
 
-func evaluateHandlers(in Input, addBoth func(model.Violation)) {
+func evaluateHandlers(in Input, classifier *boundaryClassifier, addBoth func(model.Violation)) {
 	window := drainWindowFor(in)
 	for _, active := range in.Handlers.Active {
+		if classifier.classifyHandler(active) {
+			continue
+		}
 		v := model.Violation{
 			Rule:      "handler-not-exited",
 			CallID:    active.CallID,
@@ -440,6 +566,7 @@ func sortedKeys(set map[string]bool) string {
 
 func evaluateMetrics(
 	in Input,
+	classifier *boundaryClassifier,
 	addStrict, addLenient func(model.Violation),
 ) {
 	// Metrics has its own invariants (each side's lifecycle counters) and the
@@ -483,6 +610,9 @@ func evaluateMetrics(
 					for _, live := range details {
 						age := time.Duration(live.AgeMS * float64(time.Millisecond))
 						if window > 0 && age < window {
+							continue
+						}
+						if classifier.classifyStream(live) {
 							continue
 						}
 						v := base
