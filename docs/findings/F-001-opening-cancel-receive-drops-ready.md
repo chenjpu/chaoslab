@@ -1,6 +1,7 @@
 # F-001：opening 阶段取消时，阻塞中的 `Receive` 直接 cleanup 丢弃在途 `ready`，绕过 §10.5 宽限期
 
 - **状态**：已修复（`connectnats-go` commit `9bf54d3`，ADR-096）；回归与重跑结果见 §6
+- **分类**：bug（运行时缺陷）
 - **发现方式**：`chaoslab` 第二批故障 `client-cancel` 实跑（`artifacts/dev-linger-cancelonly`）触发 `streams-not-drained` 与窗口外 `resource_exhausted`；随后用最小复现定位并确认
 - **被测版本**：`github.com/chenjpu/connectnats` commit `d93f2607f84bdcced4c612b502ff9a2a584e3d7d`
 - **规范依据**：`connectnats-go/docs/protocol.md` §10.5（L573–L583）、§12.1（L633）、§12.4（L676）

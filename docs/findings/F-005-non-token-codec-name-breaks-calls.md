@@ -1,10 +1,11 @@
 # F-005：`WithCodecs` 接受非 token codec 名称，CR/LF 被 `nats.go` 清洗后每次调用 `Unimplemented`
 
 - **状态**：已修复（`connectnats-go` PR #18 / commit `61f3f8f` / ADR-101）
+- **分类**：hardening（构造期校验加固，不计入运行时 bug finding）
 - **发现方式**：`chaoslab` #18 选项矩阵探针；最小复现位于 `repro/optionmatrix/repro_test.go` 的 `TestNonTokenCodecNameRejected`
 - **影响版本**：`github.com/chenjpu/connectnats` commit `1b31d65`（修复前 `main`）
 - **规范/契约依据**：`connectnats-go/docs/protocol.md` §5.4（`Connect-Codec` 是 token）、`docs/design.md` 编码字段、ADR-101
-- **严重度**：中。配置错误被延迟到每次调用：注册名在发送 header 时被 `nats.go` 清洗，对端看到不同名称，所有调用返回 `Unimplemented`；空串/空格名称也会通过构造但违反协议 token 约束。
+- **严重度**：低（hardening）。仅当用户注册非 token 的自定义 codec 名称时触发；配置错误被延迟到每次调用：注册名在发送 header 时被 `nats.go` 清洗，对端看到不同名称，所有调用返回 `Unimplemented`；空串/空格名称也会通过构造但违反协议 token 约束。
 
 ---
 
