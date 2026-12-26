@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -60,6 +60,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `late-frame` | 10s | 5 | 5 | 定向终态后迟到帧：按 procedure 延迟 `ready` / `headers` / `msg` / `end`，覆盖取消/Close 后迟到帧与元数据不可见性 |
 | `credit-stall` | 8s | 4 | 5 | 定向 credit 丢弃/延迟：窗口耗尽超时、ping 携带累计 credit 恢复、双向批量请求后 credit 阻塞 |
 | `slow-consumer` | 8s | 2 | 5 | 定向慢消费者：单流队列溢出与共享响应池丢弃，校验爆炸半径、恢复调用与资源归零 |
+| `restart-opening` | 10s | 4 | 5 | 定向 opening 阶段停止/重启：延迟 `ready` 80ms，覆盖 `Transport.Close`/`Shutdown`（含到期）、替换 Transport、Close 后立即断连与真实连接丢失 |
+| `cancel-loss` | 8s | 4 | 5 | 定向 cancel 丢弃/延迟：400ms keepalive 边界、客户端资源释放、终态错误码与同 Transport 控制调用 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -69,6 +71,10 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 `credit-stall` 是定向场景：setup 以帧级规则丢弃 `client -> server` 的 `credit` 帧（`/svc01/Count`、`/svc02/Count`、`/svc01/Echo`），并把 `/svc03/Count` 的 `credit` 延迟 100ms。worker 轮转 4 种变体：`credit-drop-timeout`（server-stream 100 条消息、默认窗口 16，只收到 16 条后因 credit 被丢弃阻塞并以 `deadline_exceeded` 结束）、`credit-ping-progress`（独立客户端启用 80ms/2s keepalive，独立 credit 帧被丢弃后由 ping 携带累计 `Connect-Consumed` 恢复并完成 32 条）、`credit-delay-progress`（延迟的 credit 仍在 100ms 后到达并完成 32 条）、`bidi-credit-drop`（独立客户端 `WithWindow(16)`，先批量发送 32 条请求再接收响应；响应 credit 以独立 `credit` 帧发出并被丢弃，服务端在 16 条响应后阻塞，调用以 `deadline_exceeded` 结束）。该场景管理自己的故障注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
 `slow-consumer` 是定向场景：运行期间把进程 `GOMAXPROCS` 临时设为 1（结束后恢复），放大 NATS 读协程、池 demux 与流 reader 之间的调度窗口；setup 只把 `/svc04/Count`、`/svc05/Count` 的 `server -> client` `ready` 延迟 100ms。两种变体都使用独立 NATS 连接/Transport（`WithWindow(0)` + `WithStreamMaxBytes(64 MiB)` + `WithReadBuffer(1)`，单流队列 1+8 槽，共享响应池最小 256 槽），在同一 Transport 上验证隔离：`stream-queue-overflow` 发送 200 条消息（低于池容量 256），只让目标流队列溢出并以 `data_loss` + `response queue overflowed` 失败，同时并发启动的新上下文控制流必须成功；`pool-drop-isolation` 发送 3000 条消息（高于池容量 256），填满共享响应池并以 `data_loss` + `response inbox pool dropped N messages` 失败，同 Transport 上先建立并空闲等待的 sibling bidi 流也必须被同一 `response inbox pool dropped` 中止（爆炸半径），静默 250ms 后同一 Transport 上的新调用必须成功（池不关闭且新调用可继续）；worker 随后在主客户端的 `/svc01/Count` 控制调用验证其他 Transport 不受影响。`calls.jsonl` 的错误消息区分单流溢出与池丢弃，`events.jsonl` 记录 `setup/scheduler`、`setup/frame-faults`、每次校验的 `load/flow-check` 与独立客户端上报的 `load/nats-error`。该场景同样拒绝非空 `--faults` 与 `--frame-faults`。
+
+`restart-opening` 是定向场景：setup 只延迟 `server -> client` 的 `ready` 80ms，并为本场景的共享客户端、主/副本 mount 与独立 Transport 统一启用 200ms interval / 600ms timeout 的对称 keepalive（宽限期 `min(interval,5s)=200ms`），使停止动作落在 opening 内但早于宽限期结束；其他场景保持默认 30s/90s。每次调用使用独立 NATS 连接/Transport，4 worker 按 seed 轮转 6 种变体：`transport-close-ready` 与 `transport-shutdown-ready` 分别执行 `Transport.Close` / 2s 限时 `Shutdown`，宽限期内迟到的 ready 到达后客户端应发布 cancel，调用以 `canceled` + `transport is closed` 结束且服务端以 `canceled` 排空；`transport-shutdown-expired` 用 25ms 预算使 `Shutdown` 返回 `context.DeadlineExceeded` 但后台宽限期继续保留路由并完成 cancel/清理；`replace-transport` 在旧 Transport 停止前创建新连接/Transport/Client，旧调用结束后新 Transport 上的 `/svc01/Count` 4 条控制调用必须成功；`close-flush-reset` 在 `Transport.Close` 返回后立即关闭底层连接，验证 Close 已 flush cancel 后才释放连接；`conn-reset` 在 opening 中直接关闭底层 `*nats.Conn` 模拟真实连接丢失，应以 `unavailable` + `NATS connection closed` 立即中止（无宽限期），同一 Transport 的新调用被拒绝为 `unavailable`，服务端只能在 keepalive 超时后以 `canceled` 释放且无 end 帧。`events.jsonl` 记录 `setup/frame-faults`、`setup/keepalive` 与 `load/flow-check`。该场景拒绝非空 `--faults` 与 `--frame-faults`。
+
+`cancel-loss` 是定向场景：setup 丢弃 `client -> server` 的 `cancel` 帧（`/svc01/Count`、`/svc04/Count`、`/svc03/Echo`）并把 `/svc02/Count` 的 cancel 延迟 800ms，同时对共享客户端、mount 与独立 Transport 启用 100ms interval / 400ms timeout 的对称 keepalive。4 worker 轮转 4 种变体：`cancel-drop-server`、`cancel-delay-server`、`cancel-drop-bidi` 在 ready 后收到首条响应/回显后 `Close`，客户端应立即得到 `canceled` + `context canceled` 并同步释放本地流资源；被丢弃或晚于 keepalive 超时到达的 cancel 无法停止服务端 handler，服务端只在 400ms keepalive 超时后以 `canceled` 结束、不发送 end 帧并移除路由，迟到 cancel 被静默丢弃。`cancel-delay-server` 使用独立客户端连接，避免延迟帧阻塞共享连接的 c2s 管道；`cancel-drop-release` 在丢弃 cancel 后立即用同一共享 Transport 发起 `/svc05/Count` 4 条控制调用，必须成功。oracle 校验预期错误码/消息、两侧 metrics 守恒与最终 `Live=0`、micro STATS 对账与资源基线；`events.jsonl` 记录 `setup/frame-faults`、`setup/keepalive` 与 `load/flow-check`。该场景拒绝非空 `--faults` 与 `--frame-faults`。
 
 拓扑由 seed 决定：每个服务都有 4 个基础 RPC 形态——`Ping`（unary）、`Collect`（client-stream）、`Count`（server-stream）、`Echo`（bidi）——并附加 `Fail`/`Panic`/`Slow`/`IgnoreCtx` 失败行为方法（`svc01` 始终包含全部四种，其它服务由 seed 选子集）。主 mount 启用 `WithMicroDiscovery` 并挂载全部服务；另外 1–2 个服务挂到非 micro 的 replica mount 上共享默认 queue group。最后一个服务的 discovery 身份覆盖 name/version/metadata。
 
