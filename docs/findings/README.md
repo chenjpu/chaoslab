@@ -40,6 +40,7 @@
 | F-004 | hardening | 低 | 仅当用户注册名为保留名 `identity` 的自定义压缩器时触发帧式/一元路径分叉；属构造期校验加固。 |
 | F-005 | hardening | 低 | 仅当用户注册非 token 的自定义 codec 名称（如含 CR/LF/空串）时触发；属构造期校验加固。 |
 | F-006 | bug（边界） | 中低 | `WithMaxCallDuration` 到期后一元 handler 迟到 `Send` 仍成功、过期后返回 nil 误报 `Unimplemented`；需 handler 超过上限仍发送或返回 nil，边界正确性问题。 |
+| F-007 | bug | 中低 | 一元 handler 设置 `CallInfo.ResponseHeader` 后返回错误时，调用方读到空的 `ResponseHeader`（同一响应的 trailer 正常）；默认配置、文档化用法可达，错误响应元数据静默丢失。 |
 
 ## 新 finding 文档格式
 
