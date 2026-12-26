@@ -83,6 +83,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 每个故障窗口期间，除负载 worker 外还有 `faultProbeLoop` 持续发送 unary/client-stream/server-stream/bidi 探针（`max-payload` 窗口额外发送 96 KiB 超限探针），保证短窗口或断连导致 worker 被占满时仍有每类调用落在窗口内；`probeWG` 在 teardown 前等待这些探针结束。每个故障结束后会等待 `--settle`，再执行恢复探针、96 KiB 大消息恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
 
+代理还提供帧级故障 API（供定向复现/场景调用，`--faults` CLI 集成留给后续场景任务）：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`，可按方向与帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）执行 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`，并支持 `Delay`、`ChunkSize` 与 `Count`；`ClearFrameFaults` 恢复原始转发。非 NATS 流量与未完成控制行会按透传处理。
+
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
 ## Oracle 双判定

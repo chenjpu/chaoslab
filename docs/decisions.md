@@ -89,6 +89,16 @@ heavy profile 包含 1 MiB 的 unary payload。NATS 默认 `max_payload` 为 1,0
 
 新增故障 `proxy-delay-c2s` 与 `proxy-delay-s2c`（75ms 基准延迟 + 最多 50ms seeded 抖动，仅作用所选方向），加入 `model.FaultSetAll` 使默认 light/heavy 故障数由 11 增至 13；strict oracle 对两者沿用 `proxy-delay` 的允许错误码（`deadline_exceeded`、`unavailable`）。单测覆盖方向隔离与 `ResetLink`，配置测试覆盖故障目录，oracle 测试覆盖新故障码集合。该条为 ADR-CL-009 的增量扩展，不修改历史条目。
 
+## ADR-CL-012 帧级故障代理 API
+
+**状态**：已采纳
+
+在代理上增加 NATS 协议帧级解析与故障规则，用于命中 opening `ready`、终态后 `headers`/`msg`/`end`、`credit`、`cancel` 等窄窗口，而不是只做连接级字节故障。`internal/fault/natsframe.go` 解析 `HPUB`/`HMSG` 的 `NATS/1.0` header block 提取 `Connect-Frame`，同时识别普通 `PUB`/`MSG` 与无 payload 的 NATS 控制命令；非 NATS 数据或无法识别的首部按原始字节透传（保留现有 echo 测试与代理透明性）。未完成帧会跨 `Read` 缓冲，完整后再应用规则。
+
+`Proxy.SetFrameFaults([]FrameFault)` / `ClearFrameFaults` 提供五种动作：`FrameDelay`（延迟）、`FrameDrop`（丢弃）、`FrameDuplicate`（重复）、`FrameReorder`（持有当前匹配帧，直到同方向下一协议单元到达后先发后者再发当前帧）、`FramePartial`（按一半或 `ChunkSize` 拆分并间隔 `Delay` 发送）。规则支持 `Direction`（`ClientToServer`/`ServerToClient`/`DirectionBoth`）、`Frames` 列表（空匹配任意 `Connect-Frame`）、`Delay`、`ChunkSize`、`Count`（0 无限，>0 限制命中次数）；按规则顺序取第一条匹配并扣减次数。普通链路延迟/抖动/限速逻辑保留；规则本身暂未接入 `--faults` CLI，待 #7（过滤/里程碑）与 #8（定向场景）接入。
+
+单测：`internal/fault/natsframe_test.go` 覆盖 `HPUB`/`HMSG` 帧提取、普通命令、半帧等待与透传；`internal/fault/frame_fault_test.go` 覆盖方向匹配、丢弃、计数重复、延迟、半帧拆分、重排与清除。真实 NATS no-fault 短跑（`light --seed 1 --duration 10s --workers 4 --services 5 --faults none`）验证代理解析不破坏正常协议流量（6,722 calls，strict/lenient PASS）。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
