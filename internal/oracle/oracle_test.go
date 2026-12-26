@@ -324,6 +324,152 @@ func TestResourceLeakThresholds(t *testing.T) {
 	}
 }
 
+func TestPerStreamDrainViolationIdentifiesStream(t *testing.T) {
+	t0 := baseTime()
+	snapshot := func(ageMS float64) model.MetricsSnapshot {
+		return model.MetricsSnapshot{
+			Counts: []model.MetricCount{{
+				Side: "client", Procedure: "/svc01/Count", Started: 1, Ready: 1, Live: 1,
+			}},
+			LiveStreams: []model.LiveStream{{
+				Side: "client", Procedure: "/svc01/Count", StreamID: "stream-live",
+				StartedAt: t0, AgeMS: ageMS,
+			}},
+		}
+	}
+	report := Evaluate(Input{
+		Early:                 snapshot(6000),
+		Late:                  snapshot(6000),
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 5 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	for _, mode := range []struct {
+		name string
+		list []model.Violation
+	}{{"strict", report.Strict}, {"lenient", report.Lenient}} {
+		var found *model.Violation
+		for i := range mode.list {
+			if mode.list[i].Rule == "streams-not-drained" {
+				found = &mode.list[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("%s: missing streams-not-drained: %v", mode.name, mode.list)
+		}
+		if found.Fields["side"] != "client" || found.Fields["procedure"] != "/svc01/Count" ||
+			found.Fields["stream_id"] != "stream-live" {
+			t.Fatalf("%s: violation fields = %v, want side/procedure/stream_id", mode.name, found.Fields)
+		}
+	}
+
+	// A connection-loss fault widens the deadline: the same 6s-old stream is
+	// still inside a 10s connection drain window.
+	faults := []model.FaultWindow{{
+		ID: "f1", Kind: "proxy-cut", StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	report = Evaluate(Input{
+		Faults:                faults,
+		Late:                  snapshot(6000),
+		DrainWindow:           time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Lenient, "streams-not-drained") != 0 {
+		t.Fatalf("stream inside connection drain window was flagged: %v", report.Lenient)
+	}
+	report = Evaluate(Input{
+		Faults:                faults,
+		Late:                  snapshot(12000),
+		DrainWindow:           time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Lenient, "streams-not-drained") != 1 {
+		t.Fatalf("stream past connection drain window was not flagged: %v", report.Lenient)
+	}
+}
+
+func TestStreamPairingHandlerAndCancelFixtures(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0, "canceled")
+	call.ExpectedCode = "canceled"
+	call.ExpectCancel = true
+	call.StreamID = "stream-cancel"
+	pairing := model.MetricsSnapshot{
+		StreamIssues: []model.StreamIssue{{
+			Side: "server:primary#g1", Procedure: call.Procedure, StreamID: "stream-bad",
+			Kind: "duplicate-start", Message: "duplicate StreamStarted",
+		}},
+	}
+	report := Evaluate(Input{
+		Calls: []model.CallRecord{call},
+		Cancels: []model.CancelCheck{{
+			CallID: call.ID, StreamID: "stream-cancel", Procedure: call.Procedure,
+		}},
+		Early: pairing,
+		Late:  pairing,
+		Handlers: model.HandlerLifecycle{
+			Started: 2, Exited: 1,
+			Active: []model.HandlerObservation{{
+				CallID: call.ID, Procedure: call.Procedure, StreamID: "stream-active",
+				StartedAt: t0, AgeMS: 9000,
+			}},
+		},
+		DrainWindow: 5 * time.Second,
+		Baseline:    model.ResourceSnapshot{Goroutines: 5},
+		Final:       model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "cancel-not-published") != 1 || countRule(report.Lenient, "cancel-not-published") != 1 {
+		t.Fatalf("missing cancel-not-published: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if countRule(report.Strict, "cancel-not-consumed") != 1 || countRule(report.Lenient, "cancel-not-consumed") != 1 {
+		t.Fatalf("missing cancel-not-consumed: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if countRule(report.Strict, "handler-not-exited") != 1 || countRule(report.Lenient, "handler-not-exited") != 1 {
+		t.Fatalf("missing handler-not-exited: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if countRule(report.Strict, "stream-pairing") != 1 || countRule(report.Lenient, "stream-pairing") != 1 {
+		t.Fatalf("missing stream-pairing: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+
+	report = Evaluate(Input{
+		Calls: []model.CallRecord{call},
+		Cancels: []model.CancelCheck{{
+			CallID: call.ID, StreamID: "stream-cancel", Procedure: call.Procedure,
+			Published: true, ServerEndCode: "canceled", ServerStreamOK: true,
+		}},
+		DrainWindow: 5 * time.Second,
+		Baseline:    model.ResourceSnapshot{Goroutines: 5},
+		Final:       model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("delivered cancel still reported: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+
+	deadlineCall := failingCall(t0, "deadline_exceeded")
+	deadlineCall.ExpectedCode = "deadline_exceeded"
+	deadlineCall.ExpectCancel = true
+	deadlineCall.StreamID = "stream-deadline"
+	report = Evaluate(Input{
+		Calls: []model.CallRecord{deadlineCall},
+		Cancels: []model.CancelCheck{{
+			CallID: deadlineCall.ID, StreamID: "stream-deadline", Procedure: deadlineCall.Procedure,
+			Published: true, ServerEndCode: "deadline_exceeded", ServerStreamOK: true,
+		}},
+		DrainWindow: 5 * time.Second,
+		Baseline:    model.ResourceSnapshot{Goroutines: 5},
+		Final:       model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("deadline server outcome should satisfy cancel check: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
 func TestExpectedErrorBehavior(t *testing.T) {
 	t0 := baseTime()
 	call := okCall(t0)

@@ -113,6 +113,8 @@ type Runner struct {
 	serviceCount int
 	earlyMetrics model.MetricsSnapshot
 	lateMetrics  model.MetricsSnapshot
+	handlers     *handlerTracker
+	handlersEnd  model.HandlerLifecycle
 }
 
 // NewRunner builds a runner for an already resolved configuration.
@@ -129,6 +131,7 @@ func NewRunner(cfg model.Config, store *artifact.Store) *Runner {
 		activeFault:  make(map[string]int),
 		warningSeen:  make(map[string]struct{}),
 		metrics:      NewMetricsRecorder(),
+		handlers:     newHandlerTracker(),
 		serviceCount: len(topo.Services),
 	}
 	r.setPhase("init")
@@ -544,7 +547,7 @@ func (r *Runner) writeNatsConf(name string, maxPayload int) (string, error) {
 func (r *Runner) buildServer(serviceIndexes []int) *connect.Server {
 	server := connect.NewServer()
 	for _, idx := range serviceIndexes {
-		registerService(server, &r.topo.Services[idx])
+		registerService(server, &r.topo.Services[idx], r.observeHandler)
 	}
 	return server
 }
@@ -768,6 +771,40 @@ func (r *Runner) waitConnected(timeout time.Duration) error {
 	}
 }
 
+func (r *Runner) cancelChecks(calls []model.CallRecord) []model.CancelCheck {
+	var out []model.CancelCheck
+	for _, call := range calls {
+		if !call.ExpectCancel {
+			continue
+		}
+		check := model.CancelCheck{
+			CallID:    call.ID,
+			StreamID:  call.StreamID,
+			Procedure: call.Procedure,
+		}
+		if r.proxy != nil && call.StreamID != "" {
+			check.Published = r.proxy.HasMilestone(call.StreamID, fault.MilestoneCancel)
+		}
+		if r.metrics != nil && call.StreamID != "" {
+			check.ServerEndCode, check.ServerStreamOK = r.metrics.ServerEndedCode(call.StreamID)
+		}
+		out = append(out, check)
+	}
+	return out
+}
+
+// drainWindow picks the observation window for the active run: connection-loss
+// faults can leave server calls to keepalive expiry, so they use the wider
+// ConnectionDrainWindow when configured.
+func (r *Runner) drainWindow() time.Duration {
+	for _, win := range r.snapshotFaults() {
+		if model.ConnectionLossFaultKind(win.Kind) {
+			return r.cfg.ConnectionDrainWindow
+		}
+	}
+	return r.cfg.DrainWindow
+}
+
 func (r *Runner) waitQuiescent(timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	var quietSince time.Time
@@ -820,6 +857,7 @@ func (r *Runner) buildSummary(
 		LenientPassed: len(report.Lenient) == 0,
 		Oracle:        report,
 		Faults:        faults,
+		Handlers:      r.handlersEnd,
 		Warnings:      r.snapshotWarnings(),
 	}
 	summary.Services = r.serviceCount
@@ -849,5 +887,6 @@ func (r *Runner) releaseRunState() {
 	r.mountConns = nil
 	r.monitorConn = nil
 	r.metrics = nil
+	r.handlers = nil
 	r.topo = nil
 }

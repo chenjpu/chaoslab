@@ -27,17 +27,34 @@ import (
 )
 
 // MetricsRecorder adapts the framework's Metrics callbacks into per-side,
-// per-procedure counters and tracks the active stream set so duplicate or
-// unmatched callbacks are visible in the snapshot.
+// per-procedure counters and tracks each active stream so duplicate or
+// unmatched callbacks, late drains, and terminal codes can be located by side,
+// procedure, and stream token.
 type MetricsRecorder struct {
-	mu        sync.Mutex
-	states    map[metricKey]*metricState
-	anomalies []string
+	mu          sync.Mutex
+	states      map[metricKey]*metricState
+	live        map[streamKey]*liveStreamState
+	serverEnded map[string]string
+	issues      []model.StreamIssue
 }
 
 type metricKey struct {
 	side      string
 	procedure string
+}
+
+type streamKey struct {
+	side     string
+	streamID string
+}
+
+type liveStreamState struct {
+	side      string
+	procedure string
+	streamID  string
+	server    bool
+	startedAt time.Time
+	ready     bool
 }
 
 type metricState struct {
@@ -51,7 +68,11 @@ type metricState struct {
 
 // NewMetricsRecorder returns an empty recorder.
 func NewMetricsRecorder() *MetricsRecorder {
-	return &MetricsRecorder{states: make(map[metricKey]*metricState)}
+	return &MetricsRecorder{
+		states:      make(map[metricKey]*metricState),
+		live:        make(map[streamKey]*liveStreamState),
+		serverEnded: make(map[string]string),
+	}
 }
 
 // MetricsForSide returns callbacks that tag every observation with side. A
@@ -86,25 +107,55 @@ func (m *MetricsRecorder) stateLocked(side, procedure string) *metricState {
 	return state
 }
 
+func (m *MetricsRecorder) issueLocked(side, procedure, streamID, kind, message string) {
+	m.issues = append(m.issues, model.StreamIssue{
+		Side:      side,
+		Procedure: procedure,
+		StreamID:  streamID,
+		Kind:      kind,
+		Message:   message,
+	})
+}
+
 func (m *MetricsRecorder) onStart(side string, info connectnats.StreamMetrics) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.stateLocked(side, info.Procedure)
 	state.started++
 	if info.StreamID == "" {
-		m.anomalies = append(m.anomalies, fmt.Sprintf("%s %s: empty stream id in StreamStarted", side, info.Procedure))
+		m.issueLocked(side, info.Procedure, "", "empty-stream-id",
+			fmt.Sprintf("%s %s: empty stream id in StreamStarted", side, info.Procedure))
 		return
 	}
+	key := streamKey{side: side, streamID: info.StreamID}
 	if _, exists := state.active[info.StreamID]; exists {
-		m.anomalies = append(m.anomalies, fmt.Sprintf("%s %s: duplicate StreamStarted for %s", side, info.Procedure, info.StreamID))
+		m.issueLocked(side, info.Procedure, info.StreamID, "duplicate-start",
+			fmt.Sprintf("%s %s: duplicate StreamStarted for stream %s", side, info.Procedure, info.StreamID))
+	} else if _, exists := m.live[key]; exists {
+		m.issueLocked(side, info.Procedure, info.StreamID, "duplicate-stream-id",
+			fmt.Sprintf("%s %s: stream %s is already live on this side", side, info.Procedure, info.StreamID))
 	}
 	state.active[info.StreamID] = struct{}{}
+	startedAt := info.StartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now().UTC()
+	}
+	m.live[key] = &liveStreamState{
+		side:      side,
+		procedure: info.Procedure,
+		streamID:  info.StreamID,
+		server:    info.Server,
+		startedAt: startedAt,
+	}
 }
 
 func (m *MetricsRecorder) onReady(side string, info connectnats.StreamMetrics) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stateLocked(side, info.Procedure).ready++
+	if live := m.live[streamKey{side: side, streamID: info.StreamID}]; live != nil {
+		live.ready = true
+	}
 }
 
 func (m *MetricsRecorder) onCreditBlocked(side string, info connectnats.StreamMetrics) {
@@ -120,20 +171,37 @@ func (m *MetricsRecorder) onEnd(side string, info connectnats.StreamMetrics, err
 	state.ended++
 	if _, ok := state.active[info.StreamID]; ok {
 		delete(state.active, info.StreamID)
+		delete(m.live, streamKey{side: side, streamID: info.StreamID})
 	} else {
-		m.anomalies = append(m.anomalies, fmt.Sprintf("%s %s: StreamEnded without active StreamStarted for %s", side, info.Procedure, info.StreamID))
+		m.issueLocked(side, info.Procedure, info.StreamID, "end-without-start",
+			fmt.Sprintf("%s %s: StreamEnded without active StreamStarted for stream %s", side, info.Procedure, info.StreamID))
 	}
 	code := "ok"
 	if err != nil {
 		code = connect.CodeOf(err).String()
 	}
 	state.errorCodes[code]++
+	if info.Server && info.StreamID != "" {
+		m.serverEnded[info.StreamID] = code
+	}
 }
 
-// Snapshot returns a consistent copy ordered by side and procedure.
+// ServerEndedCode returns the terminal code reported by the server side for
+// streamID, when a server StreamEnded callback was observed.
+func (m *MetricsRecorder) ServerEndedCode(streamID string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	code, ok := m.serverEnded[streamID]
+	return code, ok
+}
+
+// Snapshot returns a consistent copy ordered by side and procedure. Active
+// streams are listed with their age so drain violations can be attributed to
+// a specific side, procedure, and stream token.
 func (m *MetricsRecorder) Snapshot(name string, ledgerRows int) model.MetricsSnapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	capturedAt := time.Now().UTC()
 	keys := make([]metricKey, 0, len(m.states))
 	for key := range m.states {
 		keys = append(keys, key)
@@ -162,13 +230,41 @@ func (m *MetricsRecorder) Snapshot(name string, ledgerRows int) model.MetricsSna
 			ErrorCodes:    codes,
 		})
 	}
-	anomalies := append([]string(nil), m.anomalies...)
+	liveKeys := make([]streamKey, 0, len(m.live))
+	for key := range m.live {
+		liveKeys = append(liveKeys, key)
+	}
+	sort.Slice(liveKeys, func(i, j int) bool {
+		if liveKeys[i].side != liveKeys[j].side {
+			return liveKeys[i].side < liveKeys[j].side
+		}
+		return liveKeys[i].streamID < liveKeys[j].streamID
+	})
+	liveStreams := make([]model.LiveStream, 0, len(liveKeys))
+	for _, key := range liveKeys {
+		live := m.live[key]
+		age := capturedAt.Sub(live.startedAt)
+		if age < 0 {
+			age = 0
+		}
+		liveStreams = append(liveStreams, model.LiveStream{
+			Side:      live.side,
+			Procedure: live.procedure,
+			StreamID:  live.streamID,
+			Server:    live.server,
+			Ready:     live.ready,
+			StartedAt: live.startedAt,
+			AgeMS:     float64(age.Microseconds()) / 1000,
+		})
+	}
+	issues := append([]model.StreamIssue(nil), m.issues...)
 	return model.MetricsSnapshot{
-		Name:       name,
-		CapturedAt: time.Now().UTC(),
-		Counts:     counts,
-		Anomalies:  anomalies,
-		LedgerRows: ledgerRows,
+		Name:         name,
+		CapturedAt:   capturedAt,
+		Counts:       counts,
+		StreamIssues: issues,
+		LiveStreams:  liveStreams,
+		LedgerRows:   ledgerRows,
 	}
 }
 

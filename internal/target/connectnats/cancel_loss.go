@@ -126,6 +126,7 @@ func (r *Runner) runCancelLossLoad(ctx context.Context) error {
 					ExpectedErrorContains: variant.expectedErrorContains,
 					Timeout:               r.cfg.CallTimeout,
 					CancelVariant:         variant.name,
+					ExpectCancel:          true,
 				}
 				r.executeCall(plan)
 				if err := sleepCtx(ctx, cancelPacing); err != nil {

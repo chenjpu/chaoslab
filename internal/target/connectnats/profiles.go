@@ -239,6 +239,18 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 1 * time.Second
 		}
 	}
+	if cfg.DrainWindow == 0 {
+		cfg.DrainWindow = 5 * time.Second
+	}
+	if cfg.ConnectionDrainWindow == 0 {
+		cfg.ConnectionDrainWindow = 10 * time.Second
+	}
+	if cfg.DrainWindow < 100*time.Millisecond {
+		return cfg, fmt.Errorf("drain window %v is too short; need at least 100ms", cfg.DrainWindow)
+	}
+	if cfg.ConnectionDrainWindow < 100*time.Millisecond {
+		return cfg, fmt.Errorf("connection drain window %v is too short; need at least 100ms", cfg.ConnectionDrainWindow)
+	}
 	if cfg.FaultSet == nil {
 		switch cfg.Level {
 		case model.LevelSmoke:

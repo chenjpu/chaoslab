@@ -30,6 +30,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
+	"github.com/chenjpu/connectnats"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/chenjpu/chaoslab/internal/model"
@@ -60,6 +61,7 @@ type callPlan struct {
 	LoopReceive           bool
 	ExpectNoHeader        bool
 	ExpectNoTrailer       bool
+	ExpectCancel          bool
 }
 
 type invokeResult struct {
@@ -359,6 +361,7 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 		ExpectedErrorContains: plan.ExpectedErrorContains,
 		ExpectNoHeader:        plan.ExpectNoHeader,
 		ExpectNoTrailer:       plan.ExpectNoTrailer,
+		ExpectCancel:          plan.ExpectCancel,
 		StreamCount:           plan.StreamCount,
 		ExpectedMessage:       expectedMessages(plan.Shape, plan.StreamCount),
 		Recovery:              plan.Recovery,
@@ -459,6 +462,9 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 	rec.ProtocolNote = res.protocolNote
 	rec.MetaHeaderGot = info.ResponseHeader().Get(headerEcho)
 	rec.MetaTrailerGot = info.ResponseTrailer().Get(headerTrailer)
+	if clientInfo, ok := info.TransportInfo.(*connectnats.ClientInfo); ok && clientInfo != nil {
+		rec.StreamID = clientInfo.StreamID
+	}
 
 	if res.err == nil {
 		rec.Outcome = model.OutcomeOK

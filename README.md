@@ -43,6 +43,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--services`：服务数量 5..10；省略时按 profile 选择。
 - `--call-timeout`：单次调用硬超时；省略时 smoke/light 8s、heavy 30s。
 - `--settle`：最后一个故障结束后的静默等待；省略时 smoke 1s、light 2s、heavy 3s。
+- `--drain-window`：无连接丢失故障时每流排空观察窗口，默认 5s（至少 100ms）。
+- `--connection-drain-window`：本次运行含 `proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload` 连接丢失故障时使用的更宽排空窗口，默认 10s。
 - `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
 - `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
@@ -116,7 +118,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - 恢复探针和故障期外的正常调用必须成功；故障期外出现传输类错误视为 finding。
 - 调用不能挂起（超过 `--call-timeout` 记为 `hang`），handler panic 不能逃逸到调用方（记为 `escaped-panic`）。
 - 标记了 `expect_no_header`/`expect_no_trailer` 的定向调用在终态后不得让迟到响应 header/trailer 进入 `CallInfo`（`late-response-header-visible` / `late-response-trailer-visible`）。
-- 每个 metrics side 必须满足 `Started - Ended == Live` 且最终 `Live == 0`（early 快照由 strict 检查，late 快照由 lenient 检查）。
+- 每个 metrics side 必须满足 `Started - Ended == Live` 且最终 `Live == 0`（early 快照由 strict 检查，late 快照由 lenient 检查）；每个 `StreamStarted`/`StreamEnded` 必须配对，重复开始/无开始结束报 `stream-pairing`，并带 `side`/`procedure`/`stream_id`/`kind`。仍在活动的流按 side/procedure/stream_id/age 报告 `streams-not-drained`，默认观察窗口 `--drain-window` 5s；含连接丢失类故障时使用 `--connection-drain-window`（默认 10s）。服务端 handler 未退出报 `handler-not-exited`（带 call_id/procedure/stream_id/age）。
+- 定向调用可用 `expect_cancel` 声明客户端应发布 cancel 且服务端流应以 `canceled` 结束（deadline 调用允许 `deadline_exceeded`）：代理未观察到 cancel 里程碑报 `cancel-not-published`，服务端终态码不符报 `cancel-not-consumed`。`opening-cancel`、`late-frame` 的 ready/headers cancel 类、`cancel-loss`、`restart-opening` 显式停止类已启用该断言。
 - 最终 `$SRV.STATS` 的请求/错误计数要与主 mount 最终 generation 的 server metrics 对齐（micro 错误计数排除 `canceled`/`deadline_exceeded`/`unavailable`/`data_loss`）。
 - 最终 goroutine/fd/heap 相对基线不能无界增长：strict slack 为 goroutine 8、fd 8、heap 64 MiB；lenient slack 为 goroutine 32、fd 32、heap 256 MiB。最终快照前会释放 harness 自己持有的账本内存。
 

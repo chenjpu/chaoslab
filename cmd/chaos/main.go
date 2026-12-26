@@ -46,6 +46,8 @@ Run flags:
   --services       number of services, 5..10 (default: profile)
   --call-timeout   per-call hard timeout (default: profile)
   --settle         quiet time after the last fault before recovery probes (default: profile)
+  --drain-window   per-stream drain observation window without connection-loss faults (default 5s)
+  --connection-drain-window  wider drain window when connection-loss faults ran (default 10s)
   --faults         comma-separated fault list, "none", or omit for profile default
   --frame-faults   semicolon-separated frame-level rules (direction/action/frames/procedures/methods/streams/arm_at/delay/chunk/count)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
@@ -122,6 +124,8 @@ func runScenario(args []string) int {
 	services := fs.Int("services", 0, "number of services (5..10)")
 	callTimeout := fs.Duration("call-timeout", 0, "per-call hard timeout")
 	settle := fs.Duration("settle", 0, "quiet time after the last fault before recovery")
+	drainWindow := fs.Duration("drain-window", 0, "per-stream drain observation window without connection-loss faults")
+	connectionDrainWindow := fs.Duration("connection-drain-window", 0, "per-stream drain observation window when connection-loss faults ran")
 	faultSpec := fs.String("faults", "", "comma-separated faults, or none")
 	frameFaultSpec := fs.String("frame-faults", "", "semicolon-separated frame fault rules")
 	outDir := fs.String("out", "", "artifact directory")
@@ -144,16 +148,18 @@ func runScenario(args []string) int {
 		return 2
 	}
 	cfg := model.Config{
-		Scenario:    *scenario,
-		Seed:        *seed,
-		Duration:    *duration,
-		Workers:     *workers,
-		Services:    *services,
-		CallTimeout: *callTimeout,
-		Settle:      *settle,
-		FaultSet:    faultSet,
-		FrameFaults: frameFaults,
-		OutDir:      *outDir,
+		Scenario:              *scenario,
+		Seed:                  *seed,
+		Duration:              *duration,
+		Workers:               *workers,
+		Services:              *services,
+		CallTimeout:           *callTimeout,
+		Settle:                *settle,
+		DrainWindow:           *drainWindow,
+		ConnectionDrainWindow: *connectionDrainWindow,
+		FaultSet:              faultSet,
+		FrameFaults:           frameFaults,
+		OutDir:                *outDir,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

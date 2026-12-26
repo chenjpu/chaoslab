@@ -46,6 +46,7 @@ type Proxy struct {
 	rate             int64 // bytes per second per direction; zero is unlimited
 	frameRules       []frameRule
 	milestoneHandler func(MilestoneEvent)
+	milestones       map[string]map[Milestone]time.Time
 	cut              bool
 	closed           bool
 	conns            map[net.Conn]struct{}
@@ -98,12 +99,13 @@ func NewProxy(name, targetURL string, seed uint64) (*Proxy, error) {
 		return nil, fmt.Errorf("proxy %s: listen: %w", name, err)
 	}
 	p := &Proxy{
-		name:     name,
-		upstream: parsed.Host,
-		listener: listener,
-		done:     make(chan struct{}),
-		conns:    make(map[net.Conn]struct{}),
-		rand:     rng.New(seed),
+		name:       name,
+		upstream:   parsed.Host,
+		listener:   listener,
+		done:       make(chan struct{}),
+		conns:      make(map[net.Conn]struct{}),
+		milestones: make(map[string]map[Milestone]time.Time),
+		rand:       rng.New(seed),
 	}
 	p.wg.Add(1)
 	go func() {
@@ -201,6 +203,42 @@ func (p *Proxy) milestoneCallback() func(MilestoneEvent) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.milestoneHandler
+}
+
+// recordMilestone retains the first observation of a lifecycle milestone for
+// streamToken so the oracle can check cancel publication after teardown.
+func (p *Proxy) recordMilestone(event MilestoneEvent) {
+	if event.Stream == "" || event.Name == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := p.milestones[event.Stream]
+	if seen == nil {
+		seen = make(map[Milestone]time.Time)
+		p.milestones[event.Stream] = seen
+	}
+	if _, exists := seen[event.Name]; !exists {
+		seen[event.Name] = event.At
+	}
+}
+
+// Milestone reports when the proxy first observed milestone for streamToken.
+func (p *Proxy) Milestone(streamToken string, milestone Milestone) (time.Time, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := p.milestones[streamToken]
+	if seen == nil {
+		return time.Time{}, false
+	}
+	at, ok := seen[milestone]
+	return at, ok
+}
+
+// HasMilestone reports whether the proxy observed milestone for streamToken.
+func (p *Proxy) HasMilestone(streamToken string, milestone Milestone) bool {
+	_, ok := p.Milestone(streamToken, milestone)
+	return ok
 }
 
 // takeFrameFault consumes one match from the first applicable rule.
@@ -496,6 +534,7 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction, state *connState) {
 				case wireComplete:
 					if unit.hasFrame || unit.procedure != "" {
 						if event, observed := state.enrich(&unit, direction); observed {
+							p.recordMilestone(event)
 							if handler := p.milestoneCallback(); handler != nil {
 								handler(event)
 							}
