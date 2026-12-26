@@ -24,16 +24,17 @@ import (
 )
 
 const (
-	oneMiB                = 1 << 20
-	heavyBigMax           = 257 << 10
-	burstReserved         = "burst"
-	lightScenario         = "light"
-	smokeScenario         = "smoke"
-	heavyScenario         = "heavy"
-	openingCancelScenario = "opening-cancel"
-	lateFrameScenario     = "late-frame"
-	creditStallScenario   = "credit-stall"
-	slowConsumerScenario  = "slow-consumer"
+	oneMiB                 = 1 << 20
+	heavyBigMax            = 257 << 10
+	burstReserved          = "burst"
+	lightScenario          = "light"
+	smokeScenario          = "smoke"
+	heavyScenario          = "heavy"
+	openingCancelScenario  = "opening-cancel"
+	lateFrameScenario      = "late-frame"
+	creditStallScenario    = "credit-stall"
+	slowConsumerScenario   = "slow-consumer"
+	restartOpeningScenario = "restart-opening"
 )
 
 // workloadProfile is the per-level payload and stream mix.
@@ -106,6 +107,13 @@ var profiles = map[string]workloadProfile{
 		streamMin:        1,
 		streamMax:        2,
 	},
+	model.LevelRestartOpening: {
+		name:             model.LevelRestartOpening,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        2,
+	},
 }
 
 // ResolveConfig fills profile defaults and validates values. The zero FaultSet
@@ -129,10 +137,12 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelCreditStall
 	case slowConsumerScenario:
 		cfg.Level = model.LevelSlowConsumer
+	case restartOpeningScenario:
+		cfg.Level = model.LevelRestartOpening
 	case burstReserved:
 		return cfg, fmt.Errorf("scenario %q is reserved and not implemented in this slice", cfg.Scenario)
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, or slow-consumer)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, or restart-opening)", cfg.Scenario)
 	}
 	if _, ok := profiles[cfg.Level]; !ok {
 		return cfg, fmt.Errorf("unsupported level %q", cfg.Level)
@@ -146,7 +156,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
-		case model.LevelOpeningCancel, model.LevelLateFrame:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening:
 			cfg.Duration = 10 * time.Second
 		case model.LevelCreditStall, model.LevelSlowConsumer:
 			cfg.Duration = 8 * time.Second
@@ -171,6 +181,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = creditWorkers
 		case model.LevelSlowConsumer:
 			cfg.Workers = slowConsumerWorkers
+		case model.LevelRestartOpening:
+			cfg.Workers = restartOpeningWorkers
 		}
 	}
 	if cfg.Workers < 1 || cfg.Workers > 2048 {
@@ -179,7 +191,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	if cfg.Services == 0 {
 		switch cfg.Level {
 		case model.LevelSmoke, model.LevelOpeningCancel, model.LevelLateFrame,
-			model.LevelCreditStall, model.LevelSlowConsumer:
+			model.LevelCreditStall, model.LevelSlowConsumer, model.LevelRestartOpening:
 			cfg.Services = 5
 		default:
 			cfg.Services = r.Range(5, 10)
@@ -191,7 +203,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	if cfg.CallTimeout == 0 {
 		switch cfg.Level {
 		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel, model.LevelLateFrame,
-			model.LevelCreditStall, model.LevelSlowConsumer:
+			model.LevelCreditStall, model.LevelSlowConsumer, model.LevelRestartOpening:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -208,7 +220,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 2 * time.Second
 		case model.LevelHeavy:
 			cfg.Settle = 3 * time.Second
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
+			model.LevelRestartOpening:
 			cfg.Settle = 1 * time.Second
 		}
 	}
@@ -216,14 +229,16 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		switch cfg.Level {
 		case model.LevelSmoke:
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
+			model.LevelRestartOpening:
 			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
 		}
 	}
 	switch cfg.Scenario {
-	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario:
+	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario,
+		restartOpeningScenario:
 		if len(cfg.FaultSet) > 0 {
 			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
 		}
