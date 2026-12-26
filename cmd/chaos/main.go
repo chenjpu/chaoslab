@@ -169,9 +169,10 @@ func runScenario(args []string) int {
 	if summary.Config.OutDir != "" {
 		fmt.Printf("chaoslab: scenario=%s seed=%d workers=%d services=%d calls=%d wall=%.1fs\n",
 			summary.Scenario, summary.Seed, summary.Workers, summary.Services, summary.Calls, summary.DurationMS/1000)
-		fmt.Printf("oracle: strict=%s (%d) lenient=%s (%d)\n",
+		fmt.Printf("oracle: strict=%s (%d) lenient=%s (%d) known-boundaries=%d\n",
 			verdict(summary.StrictPassed), summary.StrictCount,
-			verdict(summary.LenientPassed), summary.LenientCount)
+			verdict(summary.LenientPassed), summary.LenientCount,
+			summary.KnownBoundaryCount)
 		printFindings("lenient", summary.Oracle.Lenient, 15)
 		printFindings("strict", summary.Oracle.Strict, 15)
 		if len(summary.Warnings) > 0 {

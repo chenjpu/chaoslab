@@ -316,35 +316,54 @@ type Violation struct {
 	Fields    map[string]any `json:"fields,omitempty"`
 }
 
+// BoundaryRecord is a server-side stream or handler that remained live at a
+// metrics snapshot and is attributable to a connection-loss fault window:
+// the matching client call ended with a connection-loss code while the fault
+// was active, so the server can only be released by keepalive expiry or a
+// later Shutdown. Known boundaries are reported separately from violations.
+type BoundaryRecord struct {
+	Kind       string   `json:"kind"`
+	Side       string   `json:"side"`
+	Procedure  string   `json:"procedure"`
+	StreamID   string   `json:"stream_id"`
+	CallID     string   `json:"call_id,omitempty"`
+	ClientCode string   `json:"client_code"`
+	Faults     []string `json:"faults"`
+	AgeMS      float64  `json:"age_ms,omitempty"`
+	Reason     string   `json:"reason"`
+}
+
 // OracleReport is the dual verdict over one run.
 type OracleReport struct {
-	Strict  []Violation `json:"strict"`
-	Lenient []Violation `json:"lenient"`
+	Strict          []Violation      `json:"strict"`
+	Lenient         []Violation      `json:"lenient"`
+	KnownBoundaries []BoundaryRecord `json:"known_boundaries,omitempty"`
 }
 
 // Summary is the machine-readable report written next to the raw artifacts.
 type Summary struct {
-	Scenario      string           `json:"scenario"`
-	Level         string           `json:"level"`
-	Seed          uint64           `json:"seed"`
-	Target        string           `json:"target"`
-	TargetCommit  string           `json:"target_commit"`
-	GoVersion     string           `json:"go_version"`
-	NatsVersion   string           `json:"nats_version"`
-	StartedAt     time.Time        `json:"started_at"`
-	EndedAt       time.Time        `json:"ended_at"`
-	DurationMS    float64          `json:"duration_ms"`
-	Config        Config           `json:"config"`
-	Services      int              `json:"services"`
-	Workers       int              `json:"workers"`
-	Calls         int              `json:"calls"`
-	Outcomes      map[string]int   `json:"outcomes"`
-	StrictPassed  bool             `json:"strict_passed"`
-	LenientPassed bool             `json:"lenient_passed"`
-	StrictCount   int              `json:"strict_violations"`
-	LenientCount  int              `json:"lenient_violations"`
-	Oracle        OracleReport     `json:"oracle"`
-	Faults        []FaultWindow    `json:"faults"`
-	Handlers      HandlerLifecycle `json:"handlers"`
-	Warnings      []string         `json:"warnings,omitempty"`
+	Scenario           string           `json:"scenario"`
+	Level              string           `json:"level"`
+	Seed               uint64           `json:"seed"`
+	Target             string           `json:"target"`
+	TargetCommit       string           `json:"target_commit"`
+	GoVersion          string           `json:"go_version"`
+	NatsVersion        string           `json:"nats_version"`
+	StartedAt          time.Time        `json:"started_at"`
+	EndedAt            time.Time        `json:"ended_at"`
+	DurationMS         float64          `json:"duration_ms"`
+	Config             Config           `json:"config"`
+	Services           int              `json:"services"`
+	Workers            int              `json:"workers"`
+	Calls              int              `json:"calls"`
+	Outcomes           map[string]int   `json:"outcomes"`
+	StrictPassed       bool             `json:"strict_passed"`
+	LenientPassed      bool             `json:"lenient_passed"`
+	StrictCount        int              `json:"strict_violations"`
+	LenientCount       int              `json:"lenient_violations"`
+	KnownBoundaryCount int              `json:"known_boundary_count"`
+	Oracle             OracleReport     `json:"oracle"`
+	Faults             []FaultWindow    `json:"faults"`
+	Handlers           HandlerLifecycle `json:"handlers"`
+	Warnings           []string         `json:"warnings,omitempty"`
 }
