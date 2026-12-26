@@ -275,6 +275,29 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `internal/engine/report_test.go` 新增 `TestReportSeparatesKnownConnectionLossBoundaries`：验证 report 单列边界表及无非空边界时输出 `None.`。
 - `go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`light --seed 1 --duration 20s --workers 8 --services 5 --faults proxy-cut`（15,299 calls）与 `--faults nats-kill`（18,956 calls）strict/lenient PASS、known-boundaries=0。
 
+## ADR-CL-022 帧变异/逐流计数/headerless INFO 与 `protocol-adversarial` 定向场景（#20）
+
+**状态**：已采纳
+
+#20 需要在不依赖随机负载与 `connectnats-go` 单测的前提下，用真实 NATS/服务端/客户端稳定命中畸形或伪造帧路径，并验证错误码、控制帧降级、能力缺失、资源释放与无串话。实现包括 `internal/fault/natsframe.go`/`proxy.go` 的帧变异、逐流计数与 headerless INFO 能力，`ExpectedErrorEmpty` oracle 规则，以及 `internal/target/connectnats/protocol_adversarial.go` 新场景。
+
+设计：
+- **`FrameMutate`**：`FrameFault` 增加 `SetHeaders`、`AppendHeaders`、`RemoveHeaders`、`ReplacePayload`/`Payload`。代理重建匹配的 NATS `HPUB`/`HMSG` 头块（保持 `NATS/1.0` 与未改 header 顺序，重算 hdr/total 长度）并按需替换 payload；可整体伪造 header 值、追加重复标量头、删除关键 header、替换 `end` JSON。`SetFrameFaults` 深拷贝这些字段，避免调用方后续修改。CLI `--frame-faults` 同步支持 `action=mutate` 及 `set_header`/`append_header`/`remove_header`/`payload` 键。
+- **`PerStreamCount`**：`Count` 可在每个 `Connect-Stream` token 上独立计数（`frameRule.streamRemaining`），使“丢/复制/重排/改写第二条 msg”等规则每次调用都从新计数开始，而不是整个 run 只命中一次。未开启时保持原有全局计数语义。
+- **`SetHeaderlessInfo`**：代理把新建客户端连接收到的 `INFO` 改写为 `headers:false`；已有连接保留已协商能力。`protocol-adversarial` 的 `no-header-support` 在建立独立客户端期间开启该开关并立即恢复（场景调用串行，无其他新连接），使 `nats.go` 的 `PublishMsg` 返回 `ErrHeadersNotSupported`，由库映射为 `Unimplemented`。
+- **`ExpectedErrorEmpty`**：`CallRecord`/oracle 新增可选断言 `expected_error_empty`；期望码匹配但错误消息非空时报 `error-message-not-empty`（strict/lenient 都失败），用于确认 `ErrMaxPayload` 控制帧降级确实丢弃了 message。
+- **`protocol-adversarial` 场景**：默认 `duration=10s`、`workers=2`、`services=8`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；`flow_common.go` 为场景接入 100ms/400ms 对称 keepalive（共享 client/mount；客户端协议错误中止且未发 cancel 时由服务端 keepalive 快速释放 handler/流）。setup 把 `nats-server` 的 `max_payload` 降到 4096（`setup/nats-max-payload`），按 procedure 安装 27 个 variant 的规则并写入 `setup/frame-faults`；调用加互斥串行执行，避免 `FrameReorder` 在共享代理 pipe 上的持有帧被其他并发流冲刷（这是代理级 reorder 的固有限制，不修改全局转发语义）。若用户显式 `--services 5/6`，缺少对应服务 procedure 的 variant 自动跳过，`no-responders`/`status-confusion`/`no-header-support` 仍运行。
+- **variant 覆盖**：客户端侧覆盖重复 `ready`、`ready` 前 `headers`/`msg`、首条消息后 `headers` 与 `Connect-Res-*`、`end` 坏 JSON、`end` metadata CR/LF/NUL 值、序号缺口/重复/重排/倒退（`sequence-regression` 把第二条 `msg` 的 `Connect-Seq` 改回 1）、缺 `Connect-Seq`、双向非法 credit（缺 `Connect-Consumed` 与超出已发送数）、错误 `ready` codec、`ready` 请求 inbox 越界；服务端侧覆盖未知帧、未知 codec、重复标量 header、procedure 与 subject 不匹配、缺 `Connect-Stream`、缺 `Connect-Protocol-Version`。能力/状态路径覆盖 `no-header-support`、`status-confusion`（脚本化对端回复同时携带 `Status: 503` 与 `Connect-Error-Code: invalid_argument`，必须按 NATS 状态得到 `unavailable` + `NATS status 503: No Responders`）和 `no-responders`（无订阅 NATS 503）。控制帧降级 `server-reject-downgrade` 把 `open` procedure 改成约 2.5 KiB 的不匹配值，使拒绝 `end` 载荷加头超过 4096 字节 `max_payload`，服务端首次发布报 `ErrMaxPayload` 后用 code-only 载荷重试，客户端得到 `invalid_argument` 且消息为空。所有 variant 设置 `ExpectedCode` 与 `ExpectedErrorContains` 或 `ExpectedErrorEmpty`，覆盖 `internal`/`invalid_argument`/`data_loss`/`unimplemented`/`unavailable`。
+- **边界与互补**：不可表示 trailer 键名被丢弃但响应仍成功的细节、fuzz/协议表驱动用例仍由 `connectnats-go` 单元测试与 fuzz 负责；终止后迟到帧不可见由现有 `late-frame` 场景和 connectnats ADR-097 回归覆盖。本场景聚焦真实 NATS/进程边界上的错误码、控制帧降级、资源排空与 metrics/handler 配对。
+- **兼容与测试**：新增 fault 单测 `TestProxyFrameMutateRewritesHeadersAndPayload`、`TestProxyPerStreamCountResetsForEachStream`、`TestRewriteInfoWithoutHeaders`、`TestParseFrameFaultMutateFields`，oracle 单测 `TestExpectedErrorMessageEmptyAfterDowngrade`；`profiles_test.go` 覆盖默认值与拒绝 `--faults`/`--frame-faults`。不改被测库线协议/API/默认值。
+
+**证据**（Go 1.27.5，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`go run -race` 场景无 data race。
+- 默认参数：`--seed 1` 387 calls（27 个 variant 各 14–16 次），`--seed 2` 386 calls（各 14–16 次）；均 strict/lenient PASS、warnings=0、known-boundaries=0，`handlers active=0`、最终 metrics `Live=0`（seed1 handlers 261/261，seed2 260/260）。
+- `go run -race --seed 1 --duration 5s --workers 2`：192 calls，27 个 variant 各 6–8 次，handlers 136/136，active=0，Live=0，PASS。
+- `--seed 3 --duration 5s --workers 2 --services 5`：196 calls，18 个 variant 各 10–12 次，handlers 156/156，active=0，Live=0，PASS；缺少服务的 variant 自动跳过。
+- 开发期实跑暴露并修正：reorder/delay 共享 pipe 并发冲刷（串行执行）、帧级规则 Count 全局耗尽（PerStreamCount）、`headers-after-first-msg` 需用 reorder 而非阻塞整条 pipe 的 delay、`msg-before-ready` 改走 bidi 首条回显、重复首条响应会先触发 metadata 封口（改为复制第二条 msg）、服务端 `Connect-Stream` 缺失文案与 bidi 批量 Send 遇 early-end 的 `io.EOF` 需要再 `Receive` 取终态错误、`server-reject-downgrade` 需要把 `max_payload` 降到 4096 并用约 2.5 KiB procedure 才能同时保证请求可送达且拒绝帧触发降级。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

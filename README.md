@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -46,7 +46,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--drain-window`：无连接丢失故障时每流排空观察窗口，默认 5s（至少 100ms）。
 - `--connection-drain-window`：本次运行含 `proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload` 连接丢失故障时使用的更宽排空窗口，默认 10s。
 - `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
-- `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）。
+- `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`/`mutate`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）；`mutate` 还支持 `set_header`/`append_header`（`Name:Value`，多个用 `|` 分隔）、`remove_header`（`|` 分隔）与 `payload`（替换载荷）。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
@@ -65,6 +65,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `restart-opening` | 10s | 4 | 5 | 定向 opening 阶段停止/重启：延迟 `ready` 80ms，覆盖 `Transport.Close`/`Shutdown`（含到期）、替换 Transport、Close 后立即断连与真实连接丢失 |
 | `cancel-loss` | 8s | 4 | 5 | 定向 cancel 丢弃/延迟：400ms keepalive 边界、客户端资源释放、终态错误码与同 Transport 控制调用 |
 | `callback-panic` | 10s | 2 | 5 | 定向用户 hook panic 矩阵：handler/codec/compressor/Metrics/logger/interceptor 的客户端与服务端 panic、清理与指标配对 |
+| `protocol-adversarial` | 10s | 2 | 8 | 定向协议对抗：重复 ready、ready 前 headers/msg、迟到 headers/元数据、序号缺口/重复/乱序/倒退、非法 credit、坏 end/trailer（CRLF/NUL）、缺/重 header、非法 codec/procedure/inbox、无 header 能力、503 no-responders、NATS status 混淆、`ErrMaxPayload` 控制帧降级 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -105,7 +106,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 每个故障窗口期间，除负载 worker 外还有 `faultProbeLoop` 持续发送 unary/client-stream/server-stream/bidi 探针（`max-payload` 窗口额外发送 96 KiB 超限探针），保证短窗口或断连导致 worker 被占满时仍有每类调用落在窗口内；`probeWG` 在 teardown 前等待这些探针结束。每个故障结束后会等待 `--settle`，再执行恢复探针、96 KiB 大消息恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
 
-代理还提供帧级故障 API 与 `--frame-faults` CLI 规则：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream` 与 `Connect-Request-Subject`，并跨帧关联 stream token → procedure/method；可按方向、帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）、procedure、method 与 stream 过滤。动作支持 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`；可配置 `Delay`、`ChunkSize`、`Count`，以及 `ArmAt`（在 `open`/`ready`/`first-msg`/`close-send`/`end`/`cancel` 里程碑被同 stream 观察到后才启用规则）；`SetMilestoneHandler` 可订阅里程碑事件，启用 `arm_at` 时 Runner 只把命中规则的里程碑写入 `events.jsonl`。非 NATS 流量与未完成控制行按透传处理。示例：`--frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open; direction=c2s,action=drop,frames=cancel,methods=Echo,count=1'`。
+代理还提供帧级故障 API 与 `--frame-faults` CLI 规则：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream` 与 `Connect-Request-Subject`，并跨帧关联 stream token → procedure/method；可按方向、帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）、procedure、method 与 stream 过滤。动作支持 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`、`FrameMutate`；`FrameMutate` 通过 `SetHeaders`/`AppendHeaders`/`RemoveHeaders`/`ReplacePayload` 重建 `HPUB`/`HMSG` 头块与长度。可配置 `Delay`、`ChunkSize`、`Count`、`PerStreamCount`（按 stream token 分别计数），以及 `ArmAt`（在 `open`/`ready`/`first-msg`/`close-send`/`end`/`cancel` 里程碑被同 stream 观察到后才启用规则）；`SetMilestoneHandler` 可订阅里程碑事件，启用 `arm_at` 时 Runner 只把命中规则的里程碑写入 `events.jsonl`。`SetHeaderlessInfo` 可让新建的 NATS 连接收到 `headers:false` 的 `INFO`，用于模拟无 header 能力；非 NATS 流量与未完成控制行按透传处理。示例：`--frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open; direction=c2s,action=drop,frames=cancel,methods=Echo,count=1; direction=s2c,action=mutate,frames=end,payload=not-json'`。
 
 `callback-panic` 是定向场景：每次调用为该 variant 建立独立服务子树（`callbackpanic.wNNcNNNNN/vNN`）、服务端/客户端连接与 Mount/Transport，覆盖 24 种用户 hook panic：
 - server handler panic（四类 RPC 形状）与服务端拦截器 panic：客户端得到固定 `internal` + `panic in server`，错误消息不包含 `SECRET-PANIC-VALUE-*` 哨兵；handler 仍触发退出记录。
@@ -113,6 +114,13 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - server/client Metrics 四个回调（`StreamStarted`/`StreamReady`/`StreamEnded`/`CreditBlocked`）panic：运行期回调被隔离且调用继续；客户端构造期 `StreamStarted` panic 按契约清理后重抛、`StreamEnded` 仍配对；`CreditBlocked` 通过窗口 1 或慢读 handler 稳定触发。
 - server logger handler panic（handler panic 日志路径）与 client logger handler panic（metrics 回调 panic 日志路径）：日志边界 recovery 生效，调用继续或按固定 `Internal` 结束。
 - 每个 variant 用 `connectnats.NewStreamTracker` 包装服务端/客户端 Metrics 并注册到 `r.metrics` 的 `server:callback`/`client:callback` side，调用后等待 `Live==0` 且 `Started==Ended`；`events.jsonl` 的 `load/callback-check` 记录各回调命中次数、配对计数、后续调用结果；服务端 handler 继续受 `handler-not-exited` 断言约束。客户端 codec/compressor/构造期 Metrics/interceptor panic 属于契约内“调用方可见的 panic”：场景在调用边界 recover 并断言 panic 值精确匹配哨兵、验证无流泄漏后，用合成的 `Internal` + `expected client hook panic` 记账；运行期 Metrics/logger panic 与服务端 panic 不得逃逸到进程层。该场景拒绝非空 `--faults` 与 `--frame-faults`。
+
+`protocol-adversarial` 是定向场景：默认 8 个服务，setup 按 procedure 安装帧级规则；为消除 reorder 持有帧被并发流提前冲刷的竞态，场景内调用串行执行。服务端/客户端统一启用 100ms/400ms 对称短 keepalive，使客户端在协议错误后未发 cancel 的服务端流在 keepalive 超时后正常释放，避免把协议对抗结果误判为泄漏。场景把 `nats-server` 的 `max_payload` 设为 4096（写入 `setup/nats-max-payload` 事件），以便用一次超长 procedure 稳定触发 `ErrMaxPayload` 控制帧降级。27 个 variant：
+- 客户端侧畸形服务端帧：`headers-before-ready`（`ready` reorder 到 `headers` 后）、`msg-before-ready`（bidi `ready` 被首条 `msg` 抢先）、`headers-after-first-msg`（`headers` reorder 到首条 `msg` 后）、`response-metadata-after-first-msg`（后续 `msg` 追加 `Connect-Res-Late`）、`bad-end-payload`（`end` 载荷改为 `not-json`）、`end-trailer-crlf` / `end-trailer-nul`（`end` metadata 值含 JSON 解码后的 CR/LF 或 NUL）、`sequence-gap` / `sequence-duplicate` / `sequence-reorder` / `sequence-regression`（bidi 批量请求后对 s2c `msg` 丢/复制/重排/把第二条序号改回 1，期望 `data_loss` + `sequence gap`；复制第二个 `msg` 以绕过首条响应 metadata 封口）、`duplicate-ready`、`client-missing-seq-header`（s2c `msg` 去掉 `Connect-Seq` → `internal`）、`invalid-credit-to-client`（s2c `credit` 的 `Connect-Consumed` 改为 999 → `data_loss`）、`invalid-credit-server-missing-header`（c2s `credit` 去掉 `Connect-Consumed` → `internal`）、`bad-ready-codec`（`ready` codec 改成 json）、`ready-outside-inbox`（`ready` 请求 subject 改成 `$SYS.bad`）。
+- 服务端侧畸形客户端帧：`server-unknown-frame`（c2s `msg` 帧名改成 bogus）、`server-unknown-codec`（`open` codec 改成 thrift）、`server-duplicate-scalar-header`（追加第二个 `Connect-Timeout-Ms`）、`server-invalid-procedure`（`open` procedure 改成另一 subject）、`server-missing-stream-header`（移除 `Connect-Stream`）、`server-missing-version-header`（移除 `Connect-Protocol-Version`）。
+- 能力与状态处理：`no-header-support` 在建立独立客户端时由代理把 `INFO` 的 `headers` 改为 `false`，`nats.go` 发布带 header 的请求返回 `ErrHeadersNotSupported`，调用应为 `unimplemented` + `does not support headers`；`status-confusion` 用脚本化对端在 `connect.rpc.scripted.Status` 回复同时带 `Status: 503`/`Description` 与 `Connect-Error-Code: invalid_argument` 的消息，客户端必须优先按 NATS 状态映射为 `unavailable` + `NATS status 503: No Responders`，不能被普通 Connect 错误混淆；`no-responders` 对无订阅的 `/noresponder/Missing` 发一元调用，验证 NATS 503 映射为 `unavailable` + `NATS status 503`。
+- 控制帧降级：`server-reject-downgrade` 把 client-stream `open` 的 `Connect-Procedure` 改为约 2.5 KiB 的不匹配 procedure；拒绝文案同时嵌入 procedure 与映射 subject，使 `end` 帧超过 4096 字节的 `max_payload`，服务端首次发布报 `ErrMaxPayload` 后以 code-only 载荷重试。调用记录断言 `invalid_argument` 且 `ExpectedErrorEmpty`（oracle 规则 `error-message-not-empty`）确认消息已被降级丢弃。
+- 帧级代理新增 `FrameMutate`（`SetHeaders`/`AppendHeaders`/`RemoveHeaders`/`ReplacePayload`，重写 HPUB/HMSG 头块与长度）、`PerStreamCount`（`Count` 按 stream token 独立计数）与 `SetHeaderlessInfo`，用于每次调用精确命中目标帧。该场景拒绝非空 `--faults` 与 `--frame-faults`；显式 `--services 5/6` 时缺少对应服务 procedure 的 variant 自动跳过，`no-responders`/`status-confusion`/`no-header-support` 仍运行。终止后迟到帧不可见性由现有 `late-frame` 场景与 connectnats 单元测试覆盖；不可表示 trailer 键名被丢弃但不影响响应的细节仍由 connectnats 单元测试覆盖，本场景覆盖对端可见的 CR/LF/NUL metadata 值拒绝。
 
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
