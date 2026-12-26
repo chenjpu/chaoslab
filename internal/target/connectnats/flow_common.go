@@ -52,7 +52,7 @@ func (r *Runner) executeFlowScenario(ctx context.Context, name string, variants 
 	if err := load(ctx); err != nil {
 		return err
 	}
-	r.waitQuiescent(5 * time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.event("load", "phase-end", name+" targeted load drained", map[string]any{
 		"ledger_rows": r.ledgerRows.Load(),
 	})
@@ -65,7 +65,7 @@ func (r *Runner) executeFlowScenario(ctx context.Context, name string, variants 
 		finalSide = state.side
 	}
 	r.runMicroChecks("final", finalSide)
-	r.waitQuiescent(time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
 	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
 		r.warn("artifact: metrics-late.json: " + err.Error())

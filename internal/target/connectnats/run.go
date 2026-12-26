@@ -79,6 +79,9 @@ func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
 		runErr = err
 		r.warn(err.Error())
 	}
+	// Snapshot handler state before teardown's Shutdown can cancel handlers and
+	// mask a call lifecycle leak.
+	r.handlersEnd = r.handlers.snapshot()
 
 	if err := r.teardown(); err != nil {
 		if runErr == nil {
@@ -98,11 +101,15 @@ func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
 	callCount := len(calls)
 
 	report := oracle.EvaluateObserved(oracle.Input{
-		Calls:       calls,
-		Faults:      faults,
-		MicroChecks: checks,
-		Early:       r.earlyMetrics,
-		Late:        r.lateMetrics,
+		Calls:                 calls,
+		Faults:                faults,
+		MicroChecks:           checks,
+		Early:                 r.earlyMetrics,
+		Late:                  r.lateMetrics,
+		DrainWindow:           r.cfg.DrainWindow,
+		ConnectionDrainWindow: r.cfg.ConnectionDrainWindow,
+		Handlers:              r.handlersEnd,
+		Cancels:               r.cancelChecks(calls),
 	})
 	if checks == nil {
 		checks = make([]model.MicroCheck, 0)
@@ -198,7 +205,7 @@ func (r *Runner) execute(ctx context.Context) error {
 	if err := r.runLoad(ctx); err != nil {
 		return err
 	}
-	r.waitQuiescent(5 * time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.event("load", "phase-end", "concurrent load drained", map[string]any{
 		"ledger_rows": r.ledgerRows.Load(),
 	})
@@ -251,7 +258,7 @@ func (r *Runner) execute(ctx context.Context) error {
 		finalSide = state.side
 	}
 	r.runMicroChecks("final", finalSide)
-	r.waitQuiescent(time.Second)
+	r.waitQuiescent(r.drainWindow())
 	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
 	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
 		r.warn("artifact: metrics-late.json: " + err.Error())

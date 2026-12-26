@@ -36,13 +36,19 @@ const (
 	headerTrailer = "X-Chaos-Trailer"
 )
 
-// registerService installs every generated method on server.
-func registerService(server *connect.Server, svc *ServiceDef) {
+// registerService installs every generated method on server. wrap, when
+// non-nil, decorates every handler; the real runner uses it for handler
+// start/exit tracking.
+func registerService(server *connect.Server, svc *ServiceDef, wrap func(connect.ServerFunc) connect.ServerFunc) {
 	for i := range svc.Methods {
 		method := &svc.Methods[i]
+		handler := handlerFor(*method)
+		if wrap != nil {
+			handler = wrap(handler)
+		}
 		server.Register(connect.Method{
 			Spec:    method.Spec,
-			Handler: handlerFor(*method),
+			Handler: handler,
 		})
 	}
 }

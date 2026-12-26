@@ -73,9 +73,15 @@ type Config struct {
 	Services    int           `json:"services"`
 	CallTimeout time.Duration `json:"call_timeout"`
 	Settle      time.Duration `json:"settle"`
-	FaultSet    []string      `json:"fault_set,omitempty"`
-	FrameFaults []string      `json:"frame_faults,omitempty"`
-	OutDir      string        `json:"out_dir"`
+	// DrainWindow is the per-stream observation window after load and before
+	// the early/late metrics snapshots when no connection-loss fault ran.
+	DrainWindow time.Duration `json:"drain_window,omitempty"`
+	// ConnectionDrainWindow is the wider observation window used when a fault
+	// window that can lose a client connection overlapped the run.
+	ConnectionDrainWindow time.Duration `json:"connection_drain_window,omitempty"`
+	FaultSet              []string      `json:"fault_set,omitempty"`
+	FrameFaults           []string      `json:"frame_faults,omitempty"`
+	OutDir                string        `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the
@@ -119,6 +125,12 @@ type CallRecord struct {
 	FaultsAtStart         []string  `json:"faults_at_start,omitempty"`
 	FaultsAtEnd           []string  `json:"faults_at_end,omitempty"`
 	Recovery              bool      `json:"recovery,omitempty"`
+	// StreamID is the framework stream token observed through CallInfo. It is
+	// empty when the call failed before the transport created a stream.
+	StreamID string `json:"stream_id,omitempty"`
+	// ExpectCancel asks the oracle to verify that a cancel frame was observed
+	// on the proxy and that the server stream ended Canceled.
+	ExpectCancel bool `json:"expect_cancel,omitempty"`
 }
 
 // FaultWindow records one injected fault, including the restore time so the
@@ -159,13 +171,77 @@ type MetricCount struct {
 	ErrorCodes    map[string]int64 `json:"error_codes,omitempty"`
 }
 
+// LiveStream describes one stream that was still active when a metrics
+// snapshot was taken. It lets the oracle name the side, procedure, and stream
+// token of a drain violation instead of reporting only an aggregate count.
+type LiveStream struct {
+	Side      string    `json:"side"`
+	Procedure string    `json:"procedure"`
+	StreamID  string    `json:"stream_id"`
+	Server    bool      `json:"server"`
+	Ready     bool      `json:"ready,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+	AgeMS     float64   `json:"age_ms"`
+}
+
+// StreamIssue is a structured StreamStarted/StreamEnded pairing violation.
+type StreamIssue struct {
+	Side      string `json:"side"`
+	Procedure string `json:"procedure"`
+	StreamID  string `json:"stream_id"`
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+}
+
 // MetricsSnapshot is a consistent copy of every counter at one point in time.
 type MetricsSnapshot struct {
-	Name       string        `json:"name"`
-	CapturedAt time.Time     `json:"captured_at"`
-	Counts     []MetricCount `json:"counts"`
-	Anomalies  []string      `json:"anomalies,omitempty"`
-	LedgerRows int           `json:"ledger_rows"`
+	Name         string        `json:"name"`
+	CapturedAt   time.Time     `json:"captured_at"`
+	Counts       []MetricCount `json:"counts"`
+	Anomalies    []string      `json:"anomalies,omitempty"`
+	StreamIssues []StreamIssue `json:"stream_issues,omitempty"`
+	LiveStreams  []LiveStream  `json:"live_streams,omitempty"`
+	LedgerRows   int           `json:"ledger_rows"`
+}
+
+// HandlerObservation identifies one server handler that is still running when
+// the execute phase ends.
+type HandlerObservation struct {
+	CallID    string    `json:"call_id,omitempty"`
+	Procedure string    `json:"procedure"`
+	StreamID  string    `json:"stream_id,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+	AgeMS     float64   `json:"age_ms"`
+}
+
+// HandlerLifecycle summarizes server handler starts and exits and lists any
+// handler that never returned before the final snapshot.
+type HandlerLifecycle struct {
+	Started int                  `json:"started"`
+	Exited  int                  `json:"exited"`
+	Active  []HandlerObservation `json:"active,omitempty"`
+}
+
+// CancelCheck records the cancel-frame and server-outcome observations for one
+// call whose scenario expected a cancel to be delivered.
+type CancelCheck struct {
+	CallID         string `json:"call_id"`
+	StreamID       string `json:"stream_id"`
+	Procedure      string `json:"procedure"`
+	Published      bool   `json:"published"`
+	ServerEndCode  string `json:"server_end_code,omitempty"`
+	ServerStreamOK bool   `json:"server_stream_found"`
+}
+
+// ConnectionLossFaultKind reports whether a fault kind can sever a client
+// connection and leave server-side streams to keepalive expiry.
+func ConnectionLossFaultKind(kind string) bool {
+	switch kind {
+	case "proxy-cut", "proxy-flap", "nats-kill", "nats-stop", "max-payload":
+		return true
+	default:
+		return false
+	}
 }
 
 // ResourceSnapshot is process resource usage at one point in time.
@@ -246,26 +322,27 @@ type OracleReport struct {
 
 // Summary is the machine-readable report written next to the raw artifacts.
 type Summary struct {
-	Scenario      string         `json:"scenario"`
-	Level         string         `json:"level"`
-	Seed          uint64         `json:"seed"`
-	Target        string         `json:"target"`
-	TargetCommit  string         `json:"target_commit"`
-	GoVersion     string         `json:"go_version"`
-	NatsVersion   string         `json:"nats_version"`
-	StartedAt     time.Time      `json:"started_at"`
-	EndedAt       time.Time      `json:"ended_at"`
-	DurationMS    float64        `json:"duration_ms"`
-	Config        Config         `json:"config"`
-	Services      int            `json:"services"`
-	Workers       int            `json:"workers"`
-	Calls         int            `json:"calls"`
-	Outcomes      map[string]int `json:"outcomes"`
-	StrictPassed  bool           `json:"strict_passed"`
-	LenientPassed bool           `json:"lenient_passed"`
-	StrictCount   int            `json:"strict_violations"`
-	LenientCount  int            `json:"lenient_violations"`
-	Oracle        OracleReport   `json:"oracle"`
-	Faults        []FaultWindow  `json:"faults"`
-	Warnings      []string       `json:"warnings,omitempty"`
+	Scenario      string           `json:"scenario"`
+	Level         string           `json:"level"`
+	Seed          uint64           `json:"seed"`
+	Target        string           `json:"target"`
+	TargetCommit  string           `json:"target_commit"`
+	GoVersion     string           `json:"go_version"`
+	NatsVersion   string           `json:"nats_version"`
+	StartedAt     time.Time        `json:"started_at"`
+	EndedAt       time.Time        `json:"ended_at"`
+	DurationMS    float64          `json:"duration_ms"`
+	Config        Config           `json:"config"`
+	Services      int              `json:"services"`
+	Workers       int              `json:"workers"`
+	Calls         int              `json:"calls"`
+	Outcomes      map[string]int   `json:"outcomes"`
+	StrictPassed  bool             `json:"strict_passed"`
+	LenientPassed bool             `json:"lenient_passed"`
+	StrictCount   int              `json:"strict_violations"`
+	LenientCount  int              `json:"lenient_violations"`
+	Oracle        OracleReport     `json:"oracle"`
+	Faults        []FaultWindow    `json:"faults"`
+	Handlers      HandlerLifecycle `json:"handlers"`
+	Warnings      []string         `json:"warnings,omitempty"`
 }

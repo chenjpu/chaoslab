@@ -65,13 +65,17 @@ var lenientTransportCodes = map[string]bool{
 
 // Input is everything the oracle needs to judge one run.
 type Input struct {
-	Calls       []model.CallRecord
-	Faults      []model.FaultWindow
-	MicroChecks []model.MicroCheck
-	Early       model.MetricsSnapshot
-	Late        model.MetricsSnapshot
-	Baseline    model.ResourceSnapshot
-	Final       model.ResourceSnapshot
+	Calls                 []model.CallRecord
+	Faults                []model.FaultWindow
+	MicroChecks           []model.MicroCheck
+	Early                 model.MetricsSnapshot
+	Late                  model.MetricsSnapshot
+	DrainWindow           time.Duration
+	ConnectionDrainWindow time.Duration
+	Handlers              model.HandlerLifecycle
+	Cancels               []model.CancelCheck
+	Baseline              model.ResourceSnapshot
+	Final                 model.ResourceSnapshot
 }
 
 // Evaluate returns the strict and lenient findings for one run.
@@ -104,9 +108,86 @@ func EvaluateObserved(in Input) model.OracleReport {
 	for _, call := range in.Calls {
 		evaluateCall(call, in.Faults, addStrict, addLenient, addBoth)
 	}
+	evaluateCancelChecks(in, addBoth)
+	evaluateHandlers(in, addBoth)
 	evaluateMetrics(in, addStrict, addLenient)
 	evaluateMicro(in, addBoth)
 	return report
+}
+
+func evaluateCancelChecks(in Input, addBoth func(model.Violation)) {
+	byCall := make(map[string]model.CancelCheck, len(in.Cancels))
+	for _, check := range in.Cancels {
+		byCall[check.CallID] = check
+	}
+	for _, call := range in.Calls {
+		if !call.ExpectCancel {
+			continue
+		}
+		base := model.Violation{
+			CallID:    call.ID,
+			Procedure: call.Procedure,
+			Fields: map[string]any{
+				"stream_id":       call.StreamID,
+				"expected_cancel": true,
+			},
+		}
+		check, ok := byCall[call.ID]
+		if !ok || call.StreamID == "" || !check.Published {
+			v := base
+			v.Rule = "cancel-not-published"
+			v.Message = fmt.Sprintf("call %s expected a cancel frame on the proxy, but no cancel milestone was observed for stream %q",
+				call.ID, call.StreamID)
+			addBoth(v)
+		}
+		acceptedEnd := check.ServerEndCode == "canceled" ||
+			(call.ExpectedCode == "deadline_exceeded" && check.ServerEndCode == "deadline_exceeded")
+		if !ok || call.StreamID == "" || !check.ServerStreamOK || !acceptedEnd {
+			v := base
+			v.Rule = "cancel-not-consumed"
+			want := "canceled"
+			if call.ExpectedCode == "deadline_exceeded" {
+				want = "canceled or deadline_exceeded"
+			}
+			v.Message = fmt.Sprintf("call %s expected the server stream for %q to end %s, got code %q (end observed=%t)",
+				call.ID, call.StreamID, want, check.ServerEndCode, check.ServerStreamOK)
+			addBoth(v)
+		}
+	}
+}
+
+func evaluateHandlers(in Input, addBoth func(model.Violation)) {
+	window := drainWindowFor(in)
+	for _, active := range in.Handlers.Active {
+		v := model.Violation{
+			Rule:      "handler-not-exited",
+			CallID:    active.CallID,
+			Procedure: active.Procedure,
+			Message: fmt.Sprintf("server handler for %s (call %q, stream %q) was still active after %.1fms (drain window %s)",
+				active.Procedure, active.CallID, active.StreamID, active.AgeMS, window),
+			Fields: map[string]any{
+				"side":      "server",
+				"stream_id": active.StreamID,
+				"call_id":   active.CallID,
+				"age_ms":    active.AgeMS,
+				"window_ms": float64(window.Microseconds()) / 1000,
+			},
+		}
+		addBoth(v)
+	}
+}
+
+func drainWindowFor(in Input) time.Duration {
+	window := in.DrainWindow
+	for _, w := range in.Faults {
+		if model.ConnectionLossFaultKind(w.Kind) {
+			if in.ConnectionDrainWindow > 0 {
+				return in.ConnectionDrainWindow
+			}
+			break
+		}
+	}
+	return window
 }
 
 // EvaluateResources compares the baseline and final resource snapshots.
@@ -365,28 +446,82 @@ func evaluateMetrics(
 	// failed-attempt records in the ledger do not need to have opened a stream:
 	// a call rejected before construction, for example resource_exhausted at
 	// the concurrency limit, is a legitimate attempt with no metric callback.
+	window := drainWindowFor(in)
 	check := func(snapshot model.MetricsSnapshot, add func(model.Violation)) {
 		for _, anomaly := range snapshot.Anomalies {
 			add(model.Violation{Rule: "metrics-anomaly", Message: anomaly})
 		}
+		for _, issue := range snapshot.StreamIssues {
+			add(model.Violation{
+				Rule:      "stream-pairing",
+				Procedure: issue.Procedure,
+				Message:   fmt.Sprintf("side %s procedure %s stream %s: %s", issue.Side, issue.Procedure, issue.StreamID, issue.Message),
+				Fields: map[string]any{
+					"side":      issue.Side,
+					"procedure": issue.Procedure,
+					"stream_id": issue.StreamID,
+					"kind":      issue.Kind,
+				},
+			})
+		}
+		type liveKey struct{ side, procedure string }
+		liveByKey := make(map[liveKey][]model.LiveStream)
+		for _, live := range snapshot.LiveStreams {
+			key := liveKey{side: live.Side, procedure: live.Procedure}
+			liveByKey[key] = append(liveByKey[key], live)
+		}
 		for _, c := range snapshot.Counts {
 			base := model.Violation{Procedure: c.Procedure, Fields: map[string]any{"side": c.Side}}
 			if c.Live != 0 {
-				v := base
-				v.Rule = "streams-not-drained"
-				v.Message = fmt.Sprintf("side %s procedure %s still has %d live streams", c.Side, c.Procedure, c.Live)
-				add(v)
+				details := liveByKey[liveKey{side: c.Side, procedure: c.Procedure}]
+				if len(details) == 0 {
+					v := base
+					v.Rule = "streams-not-drained"
+					v.Message = fmt.Sprintf("side %s procedure %s still has %d live streams", c.Side, c.Procedure, c.Live)
+					add(v)
+				} else {
+					for _, live := range details {
+						age := time.Duration(live.AgeMS * float64(time.Millisecond))
+						if window > 0 && age < window {
+							continue
+						}
+						v := base
+						v.Rule = "streams-not-drained"
+						v.Message = fmt.Sprintf(
+							"side %s procedure %s stream %s still live after %.1fms (drain window %s, ready=%t, server=%t)",
+							live.Side, live.Procedure, live.StreamID, live.AgeMS, window, live.Ready, live.Server,
+						)
+						v.Fields = map[string]any{
+							"side":      live.Side,
+							"procedure": live.Procedure,
+							"stream_id": live.StreamID,
+							"age_ms":    live.AgeMS,
+							"window_ms": float64(window.Microseconds()) / 1000,
+							"ready":     live.Ready,
+							"server":    live.Server,
+						}
+						add(v)
+					}
+				}
 			}
 			if c.Started-c.Ended != c.Live {
 				v := base
 				v.Rule = "metrics-not-conserved"
 				v.Message = fmt.Sprintf("side %s procedure %s has started=%d ended=%d live=%d", c.Side, c.Procedure, c.Started, c.Ended, c.Live)
+				v.Fields = map[string]any{
+					"side": c.Side, "procedure": c.Procedure,
+					"started": c.Started, "ended": c.Ended, "live": c.Live,
+				}
 				add(v)
 			}
 			if c.Ready > c.Started || c.Ready > c.Ended+c.Live {
 				v := base
 				v.Rule = "metrics-ready-impossible"
 				v.Message = fmt.Sprintf("side %s procedure %s has ready=%d started=%d ended=%d live=%d", c.Side, c.Procedure, c.Ready, c.Started, c.Ended, c.Live)
+				v.Fields = map[string]any{
+					"side": c.Side, "procedure": c.Procedure,
+					"started": c.Started, "ended": c.Ended, "live": c.Live, "ready": c.Ready,
+				}
 				add(v)
 			}
 		}
