@@ -99,6 +99,23 @@ heavy profile 包含 1 MiB 的 unary payload。NATS 默认 `max_payload` 为 1,0
 
 单测：`internal/fault/natsframe_test.go` 覆盖 `HPUB`/`HMSG` 帧提取、普通命令、半帧等待与透传；`internal/fault/frame_fault_test.go` 覆盖方向匹配、丢弃、计数重复、延迟、半帧拆分、重排与清除。真实 NATS no-fault 短跑（`light --seed 1 --duration 10s --workers 4 --services 5 --faults none`）验证代理解析不破坏正常协议流量（6,722 calls，strict/lenient PASS）。
 
+## ADR-CL-013 帧级规则过滤与生命周期里程碑触发
+
+**状态**：已采纳
+
+ADR-CL-012 的帧级规则最初只能按方向和帧名全局匹配；为避免全局故障噪声掩盖目标调用，并让故障在确定的生命周期时点生效，增加按 procedure/method/stream 过滤、里程碑触发与 CLI 配置。
+
+**决策**：
+
+1. **协议元数据与流关联**：解析器从 `NATS/1.0` header block 提取 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream`、`Connect-Request-Subject`，并记录 NATS `subject`/`reply`；每个代理连接共享 `connState`，从 `open` 的 `Connect-Stream`/`reply` respInbox、`ready` 的 respInbox 与 `Connect-Request-Subject` 映射、以及后续 respInbox/reqInbox 帧关联 stream token → procedure/method。无 header 消息或非 NATS 流量保持透传。
+2. **过滤与里程碑**：`FrameFault` 增加 `Procedures`/`Methods`/`Streams` 精确过滤与 `ArmAt`。里程碑在 proxy 观测点定义：`open`（C2S）、`ready`（S2C）、`first-msg`（每 stream 首条 `msg` 帧）、`close-send`（C2S）、`end`（S2C）、`cancel`（C2S）。里程碑按 stream 记录且在匹配规则前更新，因此 `ArmAt` 规则在该 stream 看到指定里程碑后才可匹配（若目标帧也是里程碑帧，可在该帧生效）。`FrameFault.MatchesEvent` 复用同一过滤条件。
+3. **Handler 与 Runner 集成**：`Proxy.SetMilestoneHandler` 提供回调；`Runner` 在配置了带 `ArmAt` 的规则时只把命中规则过滤条件的里程碑事件写入 `events.jsonl`（`kind=milestone`），避免正常 heavy 流量被海量日志淹没；安装规则时写入 `frame-faults` setup 事件。
+4. **CLI/Config**：`model.Config.FrameFaults []string` 与 `--frame-faults` 接受分号分隔规则，每条规则为逗号分隔 `key=value`（`direction` 默认 `both`；支持 `action`、`frames`、`procedures`、`methods`、`streams`、`delay`、`chunk`、`count`、`arm_at`/`arm`）；`ResolveConfig` 校验规则，`internal/fault/config.go` 负责解析；规则随配置写入 `summary.json`。与现有 `--faults` 并存（帧级规则为独立全局规则，不占顺序故障窗口；需要按时间窗启停时由后续定向场景组合）。
+
+**证据**：`internal/fault/config_test.go` 覆盖解析、列表、默认值与非法规则；`internal/fault/lifecycle_test.go` 覆盖 procedure/method/stream 过滤、`arm_at=ready` 与 `arm_at=first-msg` 触发、里程碑事件顺序与字段（open/ready/first-msg/close-send/cancel/end，且第二条 msg 不重复触发 first-msg）。真实 NATS 端到端短跑：
+- `light --seed 1 --duration 10s --workers 4 --services 5 --faults none --frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms'`：5,562 calls，strict/lenient PASS；
+- `light --seed 2 --duration 10s --workers 4 --services 5 --faults none --frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open'`：7,888 calls，strict/lenient PASS，`events.jsonl` 记录 390 条仅命中 `/svc01/Count` 的 `open` 里程碑事件。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、慢消费者、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。

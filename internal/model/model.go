@@ -62,6 +62,7 @@ type Config struct {
 	CallTimeout time.Duration `json:"call_timeout"`
 	Settle      time.Duration `json:"settle"`
 	FaultSet    []string      `json:"fault_set,omitempty"`
+	FrameFaults []string      `json:"frame_faults,omitempty"`
 	OutDir      string        `json:"out_dir"`
 }
 
