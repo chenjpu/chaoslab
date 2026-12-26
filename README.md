@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -64,6 +64,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `slow-consumer` | 8s | 2 | 5 | 定向慢消费者：单流队列溢出与共享响应池丢弃，校验爆炸半径、恢复调用与资源归零 |
 | `restart-opening` | 10s | 4 | 5 | 定向 opening 阶段停止/重启：延迟 `ready` 80ms，覆盖 `Transport.Close`/`Shutdown`（含到期）、替换 Transport、Close 后立即断连与真实连接丢失 |
 | `cancel-loss` | 8s | 4 | 5 | 定向 cancel 丢弃/延迟：400ms keepalive 边界、客户端资源释放、终态错误码与同 Transport 控制调用 |
+| `callback-panic` | 10s | 2 | 5 | 定向用户 hook panic 矩阵：handler/codec/compressor/Metrics/logger/interceptor 的客户端与服务端 panic、清理与指标配对 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -106,7 +107,14 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 代理还提供帧级故障 API 与 `--frame-faults` CLI 规则：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream` 与 `Connect-Request-Subject`，并跨帧关联 stream token → procedure/method；可按方向、帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）、procedure、method 与 stream 过滤。动作支持 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`；可配置 `Delay`、`ChunkSize`、`Count`，以及 `ArmAt`（在 `open`/`ready`/`first-msg`/`close-send`/`end`/`cancel` 里程碑被同 stream 观察到后才启用规则）；`SetMilestoneHandler` 可订阅里程碑事件，启用 `arm_at` 时 Runner 只把命中规则的里程碑写入 `events.jsonl`。非 NATS 流量与未完成控制行按透传处理。示例：`--frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open; direction=c2s,action=drop,frames=cancel,methods=Echo,count=1'`。
 
-尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
+`callback-panic` 是定向场景：每次调用为该 variant 建立独立服务子树（`callbackpanic.wNNcNNNNN/vNN`）、服务端/客户端连接与 Mount/Transport，覆盖 24 种用户 hook panic：
+- server handler panic（四类 RPC 形状）与服务端拦截器 panic：客户端得到固定 `internal` + `panic in server`，错误消息不包含 `SECRET-PANIC-VALUE-*` 哨兵；handler 仍触发退出记录。
+- server/client codec（`MarshalWrite`/`UnmarshalRead`）与 compressor（`Compress`/`Decompress`）panic：服务端路径回落为固定 `Internal` 并清理；客户端路径按库契约先清理流/路由/名额再把 panic 原样抛给调用方，场景恢复后在同一 Transport 上执行一次后续调用并验证成功。
+- server/client Metrics 四个回调（`StreamStarted`/`StreamReady`/`StreamEnded`/`CreditBlocked`）panic：运行期回调被隔离且调用继续；客户端构造期 `StreamStarted` panic 按契约清理后重抛、`StreamEnded` 仍配对；`CreditBlocked` 通过窗口 1 或慢读 handler 稳定触发。
+- server logger handler panic（handler panic 日志路径）与 client logger handler panic（metrics 回调 panic 日志路径）：日志边界 recovery 生效，调用继续或按固定 `Internal` 结束。
+- 每个 variant 用 `connectnats.NewStreamTracker` 包装服务端/客户端 Metrics 并注册到 `r.metrics` 的 `server:callback`/`client:callback` side，调用后等待 `Live==0` 且 `Started==Ended`；`events.jsonl` 的 `load/callback-check` 记录各回调命中次数、配对计数、后续调用结果；服务端 handler 继续受 `handler-not-exited` 断言约束。客户端 codec/compressor/构造期 Metrics/interceptor panic 属于契约内“调用方可见的 panic”：场景在调用边界 recover 并断言 panic 值精确匹配哨兵、验证无流泄漏后，用合成的 `Internal` + `expected client hook panic` 记账；运行期 Metrics/logger panic 与服务端 panic 不得逃逸到进程层。该场景拒绝非空 `--faults` 与 `--frame-faults`。
+
+尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
 ## Oracle 双判定
 

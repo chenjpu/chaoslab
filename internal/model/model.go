@@ -36,6 +36,8 @@ const (
 	LevelRestartOpening = "restart-opening"
 	// LevelCancelLoss is the targeted dropped/delayed cancel frame profile.
 	LevelCancelLoss = "cancel-loss"
+	// LevelCallbackPanic is the targeted user hook panic boundary profile.
+	LevelCallbackPanic = "callback-panic"
 )
 
 // Call outcomes recorded in the ledger.
