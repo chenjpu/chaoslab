@@ -1,0 +1,686 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"github.com/chenjpu/connectnats"
+	"github.com/nats-io/nats.go"
+
+	"github.com/chenjpu/chaoslab/internal/artifact"
+	"github.com/chenjpu/chaoslab/internal/fault"
+	"github.com/chenjpu/chaoslab/internal/model"
+	"github.com/chenjpu/chaoslab/internal/rng"
+)
+
+const (
+	mountPrimary = "primary"
+	mountReplica = "replica"
+	sideClient   = "client"
+
+	// maxMountedCalls is intentionally above the framework default so the
+	// harness does not manufacture resource exhaustion during ordinary load.
+	maxMountedCalls = 4096
+
+	quiescentHold = 150 * time.Millisecond
+)
+
+type mountState struct {
+	name      string
+	side      string
+	service   *connectnats.Service
+	serviceID []int
+}
+
+// Runner owns one chaos run: the NATS server, the proxy, the client, the
+// mounted services, the ledger, and the evidence files.
+type Runner struct {
+	cfg     model.Config
+	profile workloadProfile
+	topo    *Topology
+	store   *artifact.Store
+
+	bin          string
+	natsVersion  string
+	targetCommit string
+
+	natsProc    *fault.NatsProcess
+	proxy       *fault.Proxy
+	clientConn  *nats.Conn
+	mountConns  map[string]*nats.Conn
+	monitorConn *nats.Conn
+	transport   *connectnats.Transport
+	client      *connect.Client
+	metrics     *MetricsRecorder
+
+	mountsMu    sync.Mutex
+	mounts      map[string]*mountState
+	generations map[string]int
+
+	phase       atomic.Value
+	closing     atomic.Bool
+	ledgerRows  atomic.Int64
+	callsMu     sync.Mutex
+	calls       []model.CallRecord
+	faultSeq    atomic.Int64
+	faultsMu    sync.Mutex
+	activeFault map[string]int
+	faults      []model.FaultWindow
+	warningMu   sync.Mutex
+	warnings    []string
+	warningSeen map[string]struct{}
+	checksMu    sync.Mutex
+	checks      []model.MicroCheck
+
+	startedAt time.Time
+
+	serviceCount int
+	earlyMetrics model.MetricsSnapshot
+	lateMetrics  model.MetricsSnapshot
+}
+
+// NewRunner builds a runner for an already resolved configuration.
+func NewRunner(cfg model.Config, store *artifact.Store) *Runner {
+	topo := GenerateTopology(cfg.Seed, cfg.Services)
+	r := &Runner{
+		cfg:          cfg,
+		profile:      profiles[cfg.Level],
+		topo:         topo,
+		store:        store,
+		mountConns:   make(map[string]*nats.Conn),
+		mounts:       make(map[string]*mountState),
+		generations:  make(map[string]int),
+		activeFault:  make(map[string]int),
+		warningSeen:  make(map[string]struct{}),
+		metrics:      NewMetricsRecorder(),
+		serviceCount: len(topo.Services),
+	}
+	r.setPhase("init")
+	return r
+}
+
+// SetPhase records the coarse phase used in timeline events.
+func (r *Runner) setPhase(phase string) {
+	r.phase.Store(phase)
+}
+
+func (r *Runner) currentPhase() string {
+	if value := r.phase.Load(); value != nil {
+		if s, ok := value.(string); ok {
+			return s
+		}
+	}
+	return "unknown"
+}
+
+// event appends one timeline entry. It is safe to call from NATS callbacks.
+func (r *Runner) event(phase, kind, message string, fields map[string]any) {
+	if r == nil || r.store == nil {
+		return
+	}
+	if phase == "" {
+		phase = r.currentPhase()
+	}
+	r.store.Event(phase, kind, message, fields)
+}
+
+func (r *Runner) warn(msg string) {
+	if msg == "" {
+		return
+	}
+	r.warningMu.Lock()
+	if _, exists := r.warningSeen[msg]; !exists {
+		r.warningSeen[msg] = struct{}{}
+		r.warnings = append(r.warnings, msg)
+	}
+	r.warningMu.Unlock()
+	r.event(r.currentPhase(), "warning", msg, nil)
+}
+
+func (r *Runner) snapshotWarnings() []string {
+	r.warningMu.Lock()
+	defer r.warningMu.Unlock()
+	return append([]string(nil), r.warnings...)
+}
+
+func (r *Runner) beginFault(kind string) {
+	r.faultsMu.Lock()
+	r.activeFault[kind]++
+	r.faultsMu.Unlock()
+}
+
+func (r *Runner) endFault(kind string) {
+	r.faultsMu.Lock()
+	if r.activeFault[kind] > 0 {
+		r.activeFault[kind]--
+		if r.activeFault[kind] == 0 {
+			delete(r.activeFault, kind)
+		}
+	}
+	r.faultsMu.Unlock()
+}
+
+func (r *Runner) activeFaultKinds() []string {
+	r.faultsMu.Lock()
+	defer r.faultsMu.Unlock()
+	out := make([]string, 0, len(r.activeFault))
+	for kind := range r.activeFault {
+		out = append(out, kind)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (r *Runner) recordFault(win model.FaultWindow) {
+	r.faultsMu.Lock()
+	r.faults = append(r.faults, win)
+	r.faultsMu.Unlock()
+	if err := r.store.AppendFault(win); err != nil {
+		r.warn("artifact: append fault: " + err.Error())
+	}
+}
+
+func (r *Runner) snapshotFaults() []model.FaultWindow {
+	r.faultsMu.Lock()
+	defer r.faultsMu.Unlock()
+	out := append([]model.FaultWindow(nil), r.faults...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out
+}
+
+func (r *Runner) appendCall(rec model.CallRecord) {
+	r.callsMu.Lock()
+	r.calls = append(r.calls, rec)
+	r.callsMu.Unlock()
+}
+
+func (r *Runner) snapshotCalls() []model.CallRecord {
+	r.callsMu.Lock()
+	defer r.callsMu.Unlock()
+	return append([]model.CallRecord(nil), r.calls...)
+}
+
+func (r *Runner) addCheck(check model.MicroCheck) {
+	r.checksMu.Lock()
+	r.checks = append(r.checks, check)
+	r.checksMu.Unlock()
+	if !check.OK {
+		r.event(check.Phase, "micro-check-failed", check.Error, map[string]any{
+			"service":        check.Service,
+			"published_name": check.PublishedName,
+			"subject":        check.Subject,
+		})
+	}
+}
+
+func (r *Runner) snapshotChecks() []model.MicroCheck {
+	r.checksMu.Lock()
+	defer r.checksMu.Unlock()
+	return append([]model.MicroCheck(nil), r.checks...)
+}
+
+func allServiceIndexes(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// setup starts the external nats-server, the link proxy, the shared client
+// transport, and both mounts.
+func (r *Runner) setup(ctx context.Context) error {
+	r.setPhase("setup")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bin, err := fault.NatsServerBinary()
+	if err != nil {
+		return err
+	}
+	r.bin = bin
+	r.natsVersion = natsServerVersion(bin)
+	r.targetCommit = targetCommit()
+
+	logPath := filepath.Join(r.store.Dir(), "nats-server.log")
+	// Payload profiles include ~1 MiB messages; the NATS default 1 MB limit is
+	// below the framed on-wire size, so the baseline server allows 8 MiB. A
+	// max_payload degradation fault is expected to restart it with a lower cap.
+	confPath := filepath.Join(r.store.Dir(), "nats.conf")
+	if err := os.WriteFile(confPath, []byte("max_payload: 8388608\n"), 0o644); err != nil {
+		return fmt.Errorf("write nats.conf: %w", err)
+	}
+	proc, err := fault.StartNats(bin, "127.0.0.1", 0, logPath, "-c", confPath)
+	if err != nil {
+		return err
+	}
+	r.natsProc = proc
+	r.event("setup", "nats-started", "external nats-server is ready", map[string]any{
+		"bin":    bin,
+		"url":    proc.URL(),
+		"pid":    proc.Pid(),
+		"log":    logPath,
+		"commit": r.targetCommit,
+	})
+
+	proxy, err := fault.NewProxy("nats-link", proc.URL(), rng.SeedFor(r.cfg.Seed, "proxy"))
+	if err != nil {
+		return err
+	}
+	r.proxy = proxy
+	r.event("setup", "proxy-started", "loopback fault proxy is listening", map[string]any{
+		"url": proxy.URL(),
+	})
+
+	clientConn, err := r.connectNats("chaos-client")
+	if err != nil {
+		return err
+	}
+	r.clientConn = clientConn
+	transport, err := connectnats.NewTransport(clientConn, connectnats.WithMetrics(r.metrics.MetricsForSide(sideClient)))
+	if err != nil {
+		return fmt.Errorf("NewTransport: %w", err)
+	}
+	r.transport = transport
+	r.client = connect.NewClient(transport)
+
+	for _, name := range []string{mountPrimary, mountReplica} {
+		conn, connErr := r.connectNats("chaos-mount-" + name)
+		if connErr != nil {
+			return connErr
+		}
+		r.mountConns[name] = conn
+	}
+
+	if _, err := r.mountOne(mountPrimary, allServiceIndexes(len(r.topo.Services)), true); err != nil {
+		return err
+	}
+	if len(r.topo.Replica) > 0 {
+		if _, err := r.mountOne(mountReplica, append([]int(nil), r.topo.Replica...), false); err != nil {
+			return err
+		}
+	}
+
+	monitor, err := r.connectNats("chaos-monitor")
+	if err != nil {
+		return err
+	}
+	r.monitorConn = monitor
+	return nil
+}
+
+func (r *Runner) connectNats(name string) (*nats.Conn, error) {
+	url := r.proxy.URL()
+	opts := []nats.Option{
+		nats.Name(name),
+		nats.Timeout(3 * time.Second),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(50 * time.Millisecond),
+		nats.ReconnectJitter(10*time.Millisecond, 50*time.Millisecond),
+		nats.DisconnectErrHandler(func(conn *nats.Conn, err error) {
+			message := "disconnected"
+			fields := map[string]any{"conn": name, "url": conn.ConnectedUrlRedacted()}
+			if err != nil {
+				message = err.Error()
+				fields["error"] = err.Error()
+			}
+			r.event("", "nats-disconnect", message, fields)
+		}),
+		nats.ReconnectHandler(func(conn *nats.Conn) {
+			r.event("", "nats-reconnect", "connection re-established", map[string]any{
+				"conn": name,
+				"url":  conn.ConnectedUrlRedacted(),
+			})
+		}),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			if !r.closing.Load() {
+				r.event("", "nats-closed", "connection closed permanently", map[string]any{"conn": name})
+			}
+		}),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			r.event("", "nats-error", err.Error(), map[string]any{"conn": name})
+		}),
+	}
+	conn, err := nats.Connect(url, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("connect %s to %s: %w", name, url, err)
+	}
+	r.event("setup", "nats-connect", "client connection established", map[string]any{
+		"conn": name,
+		"url":  url,
+	})
+	return conn, nil
+}
+
+func (r *Runner) buildServer(serviceIndexes []int) *connect.Server {
+	server := connect.NewServer()
+	for _, idx := range serviceIndexes {
+		registerService(server, &r.topo.Services[idx])
+	}
+	return server
+}
+
+func (r *Runner) mountOne(name string, serviceIndexes []int, withMicro bool) (*mountState, error) {
+	conn := r.mountConns[name]
+	if conn == nil {
+		return nil, fmt.Errorf("mount %s: no NATS connection", name)
+	}
+	r.mountsMu.Lock()
+	gen := r.generations[name] + 1
+	r.generations[name] = gen
+	r.mountsMu.Unlock()
+
+	side := fmt.Sprintf("server:%s#g%d", name, gen)
+	options := []connectnats.Option{
+		connectnats.WithMetrics(r.metrics.MetricsForSide(side)),
+		connectnats.WithMaxConcurrentCalls(maxMountedCalls),
+	}
+	if withMicro {
+		options = append(options, connectnats.WithMicroDiscovery(toFrameworkMicro(r.topo.MicroConfig())))
+	}
+	server := r.buildServer(serviceIndexes)
+	started := time.Now()
+	service, err := connectnats.Mount(conn, server, options...)
+	if err != nil {
+		return nil, fmt.Errorf("mount %s (%s): %w", name, side, err)
+	}
+	state := &mountState{
+		name:      name,
+		side:      side,
+		service:   service,
+		serviceID: append([]int(nil), serviceIndexes...),
+	}
+	r.mountsMu.Lock()
+	r.mounts[name] = state
+	r.mountsMu.Unlock()
+	r.event(r.currentPhase(), "mount", "service mount is ready", map[string]any{
+		"mount":         name,
+		"side":          side,
+		"services":      len(serviceIndexes),
+		"micro":         withMicro,
+		"subscriptions": service.SubscriptionCount(),
+		"elapsed_ms":    float64(time.Since(started).Microseconds()) / 1000,
+	})
+	return state, nil
+}
+
+func (r *Runner) currentMount(name string) *mountState {
+	r.mountsMu.Lock()
+	defer r.mountsMu.Unlock()
+	return r.mounts[name]
+}
+
+func toFrameworkMicro(c MicroConfig) connectnats.MicroConfig {
+	out := connectnats.MicroConfig{
+		Version:     c.Version,
+		Description: c.Description,
+		Metadata:    maps.Clone(c.Metadata),
+		Services:    make(map[string]connectnats.MicroServiceInfo, len(c.Services)),
+	}
+	for token, info := range c.Services {
+		out.Services[token] = connectnats.MicroServiceInfo{
+			Name:        info.Name,
+			Version:     info.Version,
+			Description: info.Description,
+			Metadata:    maps.Clone(info.Metadata),
+		}
+	}
+	return out
+}
+
+func natsServerVersion(bin string) string {
+	out, err := exec.Command(bin, "-v").CombinedOutput()
+	if err != nil {
+		return "unknown"
+	}
+	line := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	if idx := strings.LastIndex(line, ":"); idx >= 0 {
+		line = strings.TrimSpace(line[idx+1:])
+	}
+	if line == "" {
+		return "unknown"
+	}
+	return line
+}
+
+func targetCommit() string {
+	var candidates []string
+	if dir := os.Getenv("CHAOS_TARGET_DIR"); dir != "" {
+		candidates = append(candidates, dir)
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(file), "..", "..", "..", "..", "connectnats-go"),
+		)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(wd, "..", "connectnats-go"),
+			filepath.Join(wd, "connectnats-go"),
+		)
+	}
+	for _, dir := range candidates {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+		if err == nil {
+			if commit := strings.TrimSpace(string(out)); commit != "" {
+				return commit
+			}
+		}
+	}
+	return "unknown"
+}
+
+// teardown releases every resource in dependency order. It is safe after a
+// partial setup and safe to call once.
+func (r *Runner) teardown() error {
+	r.setPhase("teardown")
+	r.closing.Store(true)
+	var first error
+	note := func(err error) {
+		if err != nil && first == nil {
+			first = err
+		}
+	}
+	if r.transport != nil {
+		note(r.transport.Close())
+	}
+	for _, name := range []string{mountReplica, mountPrimary} {
+		state := r.currentMount(name)
+		if state == nil || state.service == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := state.service.Shutdown(ctx); err != nil {
+			note(fmt.Errorf("shutdown mount %s: %w", name, err))
+		}
+		cancel()
+	}
+	if r.monitorConn != nil && !r.monitorConn.IsClosed() {
+		r.monitorConn.Close()
+	}
+	if r.clientConn != nil && !r.clientConn.IsClosed() {
+		r.clientConn.Close()
+	}
+	for _, conn := range r.mountConns {
+		if conn != nil && !conn.IsClosed() {
+			conn.Close()
+		}
+	}
+	if r.proxy != nil {
+		r.proxy.Close()
+	}
+	if r.natsProc != nil {
+		if err := r.natsProc.Kill(); err != nil {
+			note(fmt.Errorf("kill nats-server: %w", err))
+		}
+	}
+	r.event("teardown", "teardown-complete", "all run resources released", nil)
+	return first
+}
+
+func (r *Runner) waitGoroutines(baseline int, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	target := baseline + 4
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= target {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (r *Runner) connectedConns() []struct {
+	name string
+	conn *nats.Conn
+} {
+	var out []struct {
+		name string
+		conn *nats.Conn
+	}
+	add := func(name string, conn *nats.Conn) {
+		if conn != nil {
+			out = append(out, struct {
+				name string
+				conn *nats.Conn
+			}{name: name, conn: conn})
+		}
+	}
+	add("client", r.clientConn)
+	for name, conn := range r.mountConns {
+		add("mount-"+name, conn)
+	}
+	add("monitor", r.monitorConn)
+	return out
+}
+
+func (r *Runner) waitConnected(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var missing []string
+	for {
+		missing = missing[:0]
+		for _, entry := range r.connectedConns() {
+			if !entry.conn.IsConnected() {
+				missing = append(missing, entry.name)
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			sort.Strings(missing)
+			return fmt.Errorf("connections not reconnected within %v: %s", timeout, strings.Join(missing, ", "))
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (r *Runner) waitQuiescent(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	var quietSince time.Time
+	for time.Now().Before(deadline) {
+		if r.metrics.Live() == 0 {
+			if quietSince.IsZero() {
+				quietSince = time.Now()
+			}
+			if time.Since(quietSince) >= quiescentHold {
+				return
+			}
+		} else {
+			quietSince = time.Time{}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.event(r.currentPhase(), "quiesce-timeout", "streams were still live after the quiescence window", map[string]any{
+		"live": r.metrics.Live(),
+	})
+}
+
+// buildSummary folds the ledger, faults, checks, and oracle verdicts into the
+// machine-readable run summary.
+func (r *Runner) buildSummary(
+	started time.Time,
+	report model.OracleReport,
+	callCount int,
+	outcomes map[string]int,
+	faults []model.FaultWindow,
+) model.Summary {
+	ended := time.Now().UTC()
+	summary := model.Summary{
+		Scenario:      r.cfg.Scenario,
+		Level:         r.cfg.Level,
+		Seed:          r.cfg.Seed,
+		Target:        "github.com/chenjpu/connectnats (local replace)",
+		TargetCommit:  r.targetCommit,
+		GoVersion:     runtime.Version(),
+		NatsVersion:   r.natsVersion,
+		StartedAt:     started,
+		EndedAt:       ended,
+		DurationMS:    float64(ended.Sub(started).Microseconds()) / 1000,
+		Config:        r.cfg,
+		Workers:       r.cfg.Workers,
+		Calls:         callCount,
+		Outcomes:      outcomes,
+		StrictCount:   len(report.Strict),
+		LenientCount:  len(report.Lenient),
+		StrictPassed:  len(report.Strict) == 0,
+		LenientPassed: len(report.Lenient) == 0,
+		Oracle:        report,
+		Faults:        faults,
+		Warnings:      r.snapshotWarnings(),
+	}
+	summary.Services = r.serviceCount
+	return summary
+}
+
+// releaseRunState drops references that only the run loop needed so the
+// final resource snapshot does not count the harness's own retained ledger.
+func (r *Runner) releaseRunState() {
+	r.mountsMu.Lock()
+	r.mounts = make(map[string]*mountState)
+	r.mountsMu.Unlock()
+	r.callsMu.Lock()
+	r.calls = nil
+	r.callsMu.Unlock()
+	r.faultsMu.Lock()
+	r.faults = nil
+	r.faultsMu.Unlock()
+	r.checksMu.Lock()
+	r.checks = nil
+	r.checksMu.Unlock()
+	r.transport = nil
+	r.client = nil
+	r.clientConn = nil
+	r.mountConns = nil
+	r.monitorConn = nil
+	r.metrics = nil
+	r.topo = nil
+}

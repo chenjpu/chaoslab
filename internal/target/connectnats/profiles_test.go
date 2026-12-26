@@ -1,0 +1,129 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"testing"
+	"time"
+
+	"github.com/chenjpu/chaoslab/internal/model"
+)
+
+func TestResolveConfigDefaultsAndValidation(t *testing.T) {
+	cfg, err := ResolveConfig(model.Config{Scenario: "smoke", Seed: 1})
+	if err != nil {
+		t.Fatalf("smoke defaults: %v", err)
+	}
+	if cfg.Duration != 20*time.Second || cfg.Workers != 6 || cfg.Services != 5 {
+		t.Fatalf("unexpected smoke defaults: %+v", cfg)
+	}
+	if len(cfg.FaultSet) == 0 {
+		t.Fatal("smoke default faults are empty")
+	}
+
+	cfg, err = ResolveConfig(model.Config{Scenario: "light", Seed: 2, FaultSet: []string{}})
+	if err != nil {
+		t.Fatalf("light explicit no faults: %v", err)
+	}
+	if len(cfg.FaultSet) != 0 {
+		t.Fatalf("explicit empty faults changed to %v", cfg.FaultSet)
+	}
+	if cfg.Workers < 5 || cfg.Workers > 20 {
+		t.Fatalf("light workers %d out of 5..20", cfg.Workers)
+	}
+	if cfg.Services < 5 || cfg.Services > 10 {
+		t.Fatalf("light services %d out of 5..10", cfg.Services)
+	}
+
+	cfg, err = ResolveConfig(model.Config{Scenario: "heavy", Seed: 3})
+	if err != nil {
+		t.Fatalf("heavy defaults: %v", err)
+	}
+	if cfg.Duration != 5*time.Minute || cfg.Workers < 64 || cfg.Workers > 256 {
+		t.Fatalf("unexpected heavy defaults: %+v", cfg)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  model.Config
+	}{
+		{"burst reserved", model.Config{Scenario: "burst"}},
+		{"unknown scenario", model.Config{Scenario: "nope"}},
+		{"short duration", model.Config{Scenario: "smoke", Duration: time.Second}},
+		{"bad service count", model.Config{Scenario: "smoke", Services: 4}},
+		{"unknown fault", model.Config{Scenario: "smoke", FaultSet: []string{"proxy-delay", "meteor"}}},
+	} {
+		if _, err := ResolveConfig(tc.cfg); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+}
+
+func TestTopologyDeterministicAndCoversShapes(t *testing.T) {
+	a := GenerateTopology(42, 0)
+	b := GenerateTopology(42, 0)
+	if len(a.Services) != len(b.Services) || len(a.Replica) != len(b.Replica) {
+		t.Fatalf("topology differs: %d/%d services, %d/%d replicas",
+			len(a.Services), len(b.Services), len(a.Replica), len(b.Replica))
+	}
+	for i := range a.Services {
+		sa, sb := &a.Services[i], &b.Services[i]
+		if sa.Token != sb.Token || len(sa.Methods) != len(sb.Methods) {
+			t.Fatalf("service %d differs: %s vs %s", i, sa.Token, sb.Token)
+		}
+		shapes := map[string]bool{}
+		for j := range sa.Methods {
+			ma, mb := &sa.Methods[j], &sb.Methods[j]
+			if ma.Name != mb.Name || ma.Shape != mb.Shape || ma.Behavior != mb.Behavior {
+				t.Fatalf("service %d method %d differs: %+v vs %+v", i, j, ma, mb)
+			}
+			shapes[ma.Shape] = true
+		}
+		for _, want := range []string{model.ShapeUnary, model.ShapeClient, model.ShapeServer, model.ShapeBidi} {
+			if !shapes[want] {
+				t.Fatalf("service %s is missing shape %s", sa.Token, want)
+			}
+		}
+	}
+	for i := range a.Replica {
+		if a.Replica[i] != b.Replica[i] {
+			t.Fatalf("replica %d differs: %d vs %d", i, a.Replica[i], b.Replica[i])
+		}
+	}
+	for _, idx := range a.Replica {
+		if !a.Services[idx].Replicated {
+			t.Fatalf("replica service %d not marked replicated", idx)
+		}
+	}
+}
+
+func TestMicroConfigReturnsIndependentMaps(t *testing.T) {
+	topo := GenerateTopology(1, 5)
+	first := topo.MicroConfig()
+	first.Metadata["suite"] = "mutated"
+	second := topo.MicroConfig()
+	if second.Metadata["suite"] == "mutated" {
+		t.Fatal("MicroConfig reused a mutable metadata map")
+	}
+	for _, info := range first.Services {
+		info.Metadata["leak"] = "x"
+	}
+	third := topo.MicroConfig()
+	for token, info := range third.Services {
+		if _, ok := info.Metadata["leak"]; ok {
+			t.Fatalf("service %s metadata map was shared across calls", token)
+		}
+	}
+}

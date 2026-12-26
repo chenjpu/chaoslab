@@ -1,0 +1,273 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package oracle
+
+import (
+	"testing"
+	"time"
+
+	"github.com/chenjpu/chaoslab/internal/model"
+)
+
+func baseTime() time.Time {
+	return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+}
+
+func okCall(t time.Time) model.CallRecord {
+	const id = "call-1"
+	call := model.CallRecord{
+		ID:              id,
+		Phase:           "load",
+		Procedure:       "/svc01/Echo",
+		Shape:           model.ShapeUnary,
+		Behavior:        model.BehaviorNormal,
+		StartedAt:       t,
+		EndedAt:         t.Add(10 * time.Millisecond),
+		Outcome:         model.OutcomeOK,
+		SentMessages:    1,
+		ReceivedMessage: 1,
+		ExpectedMessage: 1,
+		DigestExpected:  "sha256:abc",
+		DigestReceived:  "sha256:abc",
+		Nonce:           "nonce-1",
+		MetaHeaderGot:   "nonce-1",
+		MetaTrailerGot:  "tr:call-1",
+	}
+	return call
+}
+
+func failingCall(t time.Time, code string) model.CallRecord {
+	call := okCall(t)
+	call.Outcome = model.OutcomeError
+	call.ErrorCode = code
+	call.ErrorMessage = "boom"
+	return call
+}
+
+func countRule(vs []model.Violation, rule string) int {
+	n := 0
+	for _, v := range vs {
+		if v.Rule == rule {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCleanRunPassesBothModes(t *testing.T) {
+	t0 := baseTime()
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{okCall(t0)},
+		Baseline: model.ResourceSnapshot{Goroutines: 5, HeapAlloc: 100},
+		Final:    model.ResourceSnapshot{Goroutines: 5, HeapAlloc: 100},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("clean run reported violations: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestSuccessContractViolationsAreShared(t *testing.T) {
+	t0 := baseTime()
+	call := okCall(t0)
+	call.MetaTrailerGot = "wrong"
+	call.DigestReceived = "sha256:def"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "success-metadata-trailer") != 1 || countRule(report.Strict, "success-content-digest") != 1 {
+		t.Fatalf("strict missing success violations: %v", report.Strict)
+	}
+	if countRule(report.Lenient, "success-metadata-trailer") != 1 || countRule(report.Lenient, "success-content-digest") != 1 {
+		t.Fatalf("lenient missing success violations: %v", report.Lenient)
+	}
+}
+
+func TestUnexpectedErrorOutsideFaultsFailsBoth(t *testing.T) {
+	t0 := baseTime()
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{failingCall(t0, "unavailable")},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "error-code-not-allowed") != 1 || countRule(report.Lenient, "error-code-not-allowed") != 1 {
+		t.Fatalf("expected shared error finding: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestStrictAndLenientErrorSetsDiffer(t *testing.T) {
+	t0 := baseTime()
+	faults := []model.FaultWindow{{
+		ID:        "f1",
+		Kind:      "proxy-delay",
+		StartedAt: t0.Add(-time.Second),
+		EndedAt:   t0.Add(time.Minute),
+	}}
+	// resource_exhausted is a transport-class code accepted by lenient mode
+	// during any fault window, but not by the strict per-fault mapping.
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{failingCall(t0, "resource_exhausted")},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "error-code-not-allowed") != 1 {
+		t.Fatalf("strict should reject resource_exhausted under proxy-delay: %v", report.Strict)
+	}
+	if len(report.Lenient) != 0 {
+		t.Fatalf("lenient should allow transport-class failure under a fault: %v", report.Lenient)
+	}
+}
+
+func TestPostFaultGraceDiffers(t *testing.T) {
+	t0 := baseTime()
+	faults := []model.FaultWindow{{
+		ID:        "f1",
+		Kind:      "proxy-delay",
+		StartedAt: t0.Add(-2 * time.Second),
+		EndedAt:   t0,
+	}}
+	call := failingCall(t0.Add(2*time.Second), "unavailable")
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "error-code-not-allowed") != 1 {
+		t.Fatalf("strict should treat call 2s after fault as outside the 1s grace: %v", report.Strict)
+	}
+	if len(report.Lenient) != 0 {
+		t.Fatalf("lenient 3s grace should allow call 2s after fault: %v", report.Lenient)
+	}
+}
+
+func TestRecoveryFailureFailsBoth(t *testing.T) {
+	t0 := baseTime()
+	faults := []model.FaultWindow{{
+		ID:        "f1",
+		Kind:      "nats-kill",
+		StartedAt: t0.Add(-time.Second),
+		EndedAt:   t0.Add(10 * time.Second),
+	}}
+	call := failingCall(t0, "unavailable")
+	call.Recovery = true
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "recovery-failed") != 1 || countRule(report.Lenient, "recovery-failed") != 1 {
+		t.Fatalf("recovery failure must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestEscapedPanicFailsBoth(t *testing.T) {
+	t0 := baseTime()
+	call := okCall(t0)
+	call.Outcome = model.OutcomePanic
+	call.EscapedPanic = "handler panic"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "escaped-panic") != 1 || countRule(report.Lenient, "escaped-panic") != 1 {
+		t.Fatalf("panic must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestMetricsConservationStrictOnlyForEarlySnapshot(t *testing.T) {
+	input := Input{
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+		Early: model.MetricsSnapshot{Counts: []model.MetricCount{{
+			Side: "client", Procedure: "/svc01/Echo", Started: 2, Ended: 1, Live: 0,
+		}}},
+	}
+	report := Evaluate(input)
+	if countRule(report.Strict, "metrics-not-conserved") != 1 {
+		t.Fatalf("strict should flag early conservation: %v", report.Strict)
+	}
+	if len(report.Lenient) != 0 {
+		t.Fatalf("early snapshot should not add lenient finding: %v", report.Lenient)
+	}
+}
+
+func TestMicroStatsMismatchFailsBoth(t *testing.T) {
+	report := Evaluate(Input{
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+		Late: model.MetricsSnapshot{Counts: []model.MetricCount{{
+			Side: "server:primary#g2", Procedure: "/svc01/Echo", Started: 4, Ready: 4, Ended: 4,
+		}}},
+		MicroChecks: []model.MicroCheck{{
+			Phase: "final", Service: "svc01", OK: true, MountSide: "server:primary#g2",
+			NumRequests: 5, NumErrors: 0,
+		}},
+	})
+	if countRule(report.Strict, "micro-metrics-mismatch") != 1 || countRule(report.Lenient, "micro-metrics-mismatch") != 1 {
+		t.Fatalf("micro mismatch must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestResourceLeakThresholds(t *testing.T) {
+	report := Evaluate(Input{
+		Baseline: model.ResourceSnapshot{Goroutines: 10},
+		Final:    model.ResourceSnapshot{Goroutines: 18}, // delta 8: strict slack allows, lenient slack allows
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("delta 8 should be within both slacks: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	report = Evaluate(Input{
+		Baseline: model.ResourceSnapshot{Goroutines: 10, FDs: 10, FDsKnown: true, HeapAlloc: 1 << 20},
+		Final:    model.ResourceSnapshot{Goroutines: 45, FDs: 50, FDsKnown: true, HeapAlloc: 400 << 20},
+	})
+	if countRule(report.Strict, "goroutine-leak") != 1 || countRule(report.Lenient, "goroutine-leak") != 1 {
+		t.Fatalf("goroutine leak must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if countRule(report.Strict, "fd-leak") != 1 || countRule(report.Strict, "heap-growth") != 1 {
+		t.Fatalf("strict should flag fd and heap growth: %v", report.Strict)
+	}
+}
+
+func TestExpectedErrorBehavior(t *testing.T) {
+	t0 := baseTime()
+	call := okCall(t0)
+	call.Behavior = model.BehaviorFail
+	call.Outcome = model.OutcomeError
+	call.ExpectedCode = "invalid_argument"
+	call.ErrorCode = "invalid_argument"
+	call.ErrorDetail = "chaos-detail:call-1"
+	report := Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("expected fail behavior should pass: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	call.ErrorDetail = "wrong"
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{call},
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if countRule(report.Strict, "expected-error-detail") != 1 || countRule(report.Lenient, "expected-error-detail") != 1 {
+		t.Fatalf("wrong expected-error detail must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}

@@ -1,0 +1,128 @@
+# ChaosLab
+
+ChaosLab 是 `connectnats-go` 的独立混沌测试工程。它通过本地 `replace` 指向 `../connectnats-go`，不修改被测仓库的线协议、Go API 和选项默认值，也不默认纳入被测仓库的 `go test ./...`。
+
+目标不是验证业务代码，而是让被测框架在真实 NATS 进程、流式/非流式调用、多个服务、并发负载与运行中故障下暴露自身问题；每次运行都落盘可复现的调用账本、故障时间线、指标、资源快照和双口径 oracle 判定。
+
+## 快速开始
+
+要求：
+
+- Go 1.27+（Windows 上使用 Go 1.28rc1，WSL 上使用 Go 1.27.3）。
+- 本地 `nats-server` 二进制（当前验证版本 v2.15.4），放在 `bin/nats-server`（Windows 为 `bin/nats-server.exe`），或用 `CHAOS_NATS_SERVER` 指定路径。
+
+构建本地 `nats-server`（在仓库根目录执行）：
+
+```sh
+GOBIN=$PWD/bin go install github.com/nats-io/nats-server/v2@v2.15.4
+```
+
+运行：
+
+```sh
+go run ./cmd/chaos list
+go run ./cmd/chaos run --scenario smoke --seed 1
+go run ./cmd/chaos run --scenario light --seed 1 --duration 60s
+go run ./cmd/chaos run --scenario light --seed 2 --out artifacts/light-seed2
+go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/baseline
+```
+
+`run` 的参数：
+
+- `--scenario`：`smoke`、`light`、`heavy`；`burst` 目前保留未实现。
+- `--seed`：确定性种子，默认 1。
+- `--duration`：负载时长；省略时用 profile 默认值。
+- `--workers`：并发负载 worker 数；省略时按 profile 选择。
+- `--services`：服务数量 5..10；省略时按 profile 选择。
+- `--call-timeout`：单次调用硬超时；省略时 smoke/light 8s、heavy 30s。
+- `--settle`：最后一个故障结束后的静默等待；省略时 smoke 1s、light 2s、heavy 3s。
+- `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
+- `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
+
+退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
+
+## 场景与负载
+
+| 场景 | 时长 | 并发 | 服务数 | 负载特征 |
+| --- | ---: | ---: | ---: | --- |
+| `smoke` | 20s | 6 | 5 | 小 payload（≤1 KiB），流 1–6 条，用于快速验证 |
+| `light` | 60s | 5–20 | 5–10 | payload ≤4 KiB，流 1–8 条（含 0 条流），默认全部当前故障 |
+| `heavy` | 5m | 64–256 | 5–10 | payload 0–257 KiB 为主并夹杂 2% 的 1 MiB；流 10–200 条、payload ≤2 KiB |
+| `burst` | — | — | — | 保留，尚未实现 |
+
+拓扑由 seed 决定：每个服务都有 4 个基础 RPC 形态——`Ping`（unary）、`Collect`（client-stream）、`Count`（server-stream）、`Echo`（bidi）——并附加 `Fail`/`Panic`/`Slow`/`IgnoreCtx` 失败行为方法（`svc01` 始终包含全部四种，其它服务由 seed 选子集）。主 mount 启用 `WithMicroDiscovery` 并挂载全部服务；另外 1–2 个服务挂到非 micro 的 replica mount 上共享默认 queue group。最后一个服务的 discovery 身份覆盖 name/version/metadata。
+
+为了让 heavy 场景中的 1 MiB 请求成功送达，harness 启动 `nats-server` 时通过生成的 `nats.conf` 设置 `max_payload: 8388608`。这是 NATS 服务端配置，不修改 `connectnats-go` 的默认值；后续的 `max_payload` 降级故障会显式用更低上限重启服务端。
+
+## 当前故障
+
+本轮仅覆盖本地环境（单 NATS 进程 + loopback TCP 代理）：
+
+| 故障 | 注入方式 |
+| --- | --- |
+| `proxy-delay` | 代理上设置 75ms 单向延迟 + 最多 50ms 的 seed 抖动，结束后恢复链路 |
+| `proxy-cut` | 代理关闭现有连接并拒绝新连接，结束后恢复；覆盖断链重连 |
+| `nats-kill` | 杀掉 `nats-server` 进程，保持下线一段时间后重启并等待所有连接重连 |
+| `nats-stop` | 调用 `nats-server -sl stop=<pid>` 走优雅停止；Windows 上该命令返回 Access denied，harness 记录事件与警告后回退到 Kill，随后重启并等待重连 |
+| `service-shutdown` | 对主 mount 调用 `Service.Shutdown`，保持下线一段时间后重新 `Mount` 并重新发布 micro discovery（新 generation side） |
+
+每个故障结束后会等待 `--settle`，再执行恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
+
+尚未纳入本轮、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、`max_payload` 降级、客户端侧故障（cancel/deadline/Close/Shutdown/回调 panic）、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
+
+## Oracle 双判定
+
+同一次运行、同一份调用账本同时用 strict 和 lenient 两套规则判定；`summary.json` 与 `report.md` 分别列出两套 findings。
+
+两套判定都检查的硬约束：
+
+- 成功调用的消息数、发送数、payload/count/order 的 SHA-256 摘要、响应 metadata header 与 trailer 必须精确匹配；期望失败的 `Fail` 行为必须返回 `invalid_argument` 且 detail 为 `chaos-detail:<callID>`。
+- 恢复探针和故障期外的正常调用必须成功；故障期外出现传输类错误视为 finding。
+- 调用不能挂起（超过 `--call-timeout` 记为 `hang`），handler panic 不能逃逸到调用方（记为 `escaped-panic`）。
+- 每个 metrics side 必须满足 `Started - Ended == Live` 且最终 `Live == 0`（early 快照由 strict 检查，late 快照由 lenient 检查）。
+- 最终 `$SRV.STATS` 的请求/错误计数要与主 mount 最终 generation 的 server metrics 对齐（micro 错误计数排除 `canceled`/`deadline_exceeded`/`unavailable`/`data_loss`）。
+- 最终 goroutine/fd/heap 相对基线不能无界增长：strict slack 为 goroutine 8、fd 8、heap 64 MiB；lenient slack 为 goroutine 32、fd 32、heap 256 MiB。最终快照前会释放 harness 自己持有的账本内存。
+
+两套判定的差异：
+
+- **strict**：错误码必须落在与该调用生命周期重叠的具体故障窗口所允许的集合内，且故障结束后的宽限期为 1s。
+  - `proxy-delay`：`deadline_exceeded`、`unavailable`
+  - `proxy-cut` / `nats-kill` / `nats-stop`：`unavailable`、`deadline_exceeded`、`data_loss`
+  - `service-shutdown`：`unavailable`、`deadline_exceeded`、`canceled`
+- **lenient**：只要调用与某个故障窗口重叠（含故障结束后 3s 宽限），就允许连接层明确的传输类错误码：`canceled`、`deadline_exceeded`、`unavailable`、`data_loss`、`resource_exhausted`、`aborted`；但仍禁止故障期外的错误、挂起、panic 逃逸、静默成功/数据损坏、资源泄漏和恢复失败。
+
+micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初始阶段和最终阶段都会检查：type、name/version/description/metadata、endpoint 列表及其 subject/queue group；最终 STATS 还会和 server metrics 对账。micro 自身的 `$SRV.>` 请求不计入数据面 metrics。
+
+## 产物
+
+每次运行输出到 `--out` 目录：
+
+- `report.md`：人读报告，包含判定、故障窗口、findings、复现命令。
+- `summary.json`：机器可读汇总与两套 oracle findings。
+- `calls.jsonl`：每次调用尝试的观测记录（阶段、方法、耗时、错误码、摘要、metadata、起止故障）。
+- `faults.jsonl`：完成的故障窗口。
+- `events.jsonl`：阶段、mount、NATS 连接/重连、故障、警告的时间线（带相对起始的 `offset_ms`）。
+- `metrics-early.json`、`metrics-late.json`：探针后与最终阶段的 metrics 快照。
+- `micro-checks.json`：PING/INFO/STATS 检查结果。
+- `resources.json`：基线/最终 goroutine、fd（Linux/WSL 可用）、heap 与代理计数。
+- `goroutines.txt`、`heap.pprof`：结束时的 goroutine dump 与堆 profile。
+- `nats-server.log`、`nats.conf`：外部 NATS 服务端日志与 harness 生成的配置。
+
+`schema` 定义见 `internal/model/model.go`。
+
+## 确定性
+
+seed 固定以下内容：服务/方法/micro 身份拓扑、worker 分配与负载分布、payload 字节、代理抖动序列、故障顺序与相对时间槽。运行时的 goroutine 调度、网络到达顺序和真实耗时不是逐字节确定的；判断 finding 时请结合 `--seed` 与账本中的实际时间戳/故障窗口。
+
+## 自测
+
+```sh
+gofmt -l .
+go vet ./...
+go test ./...
+go test -race ./...
+```
+
+单元测试覆盖：`rng` 确定性、代理延迟/断链/恢复、oracle strict/lenient 差异、配置解析与拓扑确定性、micro 配置 map 隔离。端到端运行需要本地 `nats-server` 二进制，未放进 `go test ./...`。
+
+设计取舍与限制见 [`docs/decisions.md`](docs/decisions.md)。

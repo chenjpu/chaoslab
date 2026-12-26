@@ -1,0 +1,77 @@
+# ChaosLab 决策与限制记录
+
+本文件记录 `chaoslab` 作为独立混沌测试工程的设计决策、首版范围与已知限制。编号格式沿用 `ADR-CL-<序号>`，只追加不修改历史条目。
+
+## ADR-CL-001 独立仓库与本地 replace
+
+**状态**：已采纳
+
+`chaoslab` 是独立 Go module（`github.com/chenjpu/chaoslab`），通过 `go.mod` 中的 `replace github.com/chenjpu/connectnats => ../connectnats-go` 指向被测仓库，只在本地 `git init`，不创建远端。运行产物写入 `artifacts/`，`bin/` 与 `artifacts/` 均被 `.gitignore` 排除。
+
+原因：混沌测试与故障注入不应改变被测仓库的测试门禁或发布流程；每次运行在 `summary.json` 记录被测仓库 `HEAD` 与实际使用的 `nats-server` 版本。被测仓库不修改线协议 v1、Go API 与选项默认值。
+
+## ADR-CL-002 首版只覆盖本地单 NATS 进程
+
+**状态**：已采纳（后续扩展）
+
+首版在单机本地运行外部 `nats-server` 子进程，客户端与 mount 均通过 loopback TCP 故障代理连接。故障集合为：
+
+- `proxy-delay`：代理层延迟 + seed 抖动
+- `proxy-cut`：代理层断链与恢复
+- `nats-kill`：强杀并重启 `nats-server`
+- `nats-stop`：优雅停止并重启 `nats-server`
+- `service-shutdown`：主 mount `Shutdown` 后重新 `Mount` 并重发 micro discovery
+
+原因：先把可复现的运行框架、调用账本、双 oracle 与资源基线跑通，再扩展故障源。3 节点 route 集群、netem/netns、lame-duck、配置重载、ACL/auth、慢消费者、`max_payload` 降级、客户端故障、burst 场景与 leaf/gateway/跨主机 WAN 不在本轮范围内。WSL2 上具备 Docker、unshare -rn、ip、tc 等能力，后续可在不改变 runner/oracle 契约的前提下扩展 topology/fault 适配层。
+
+## ADR-CL-003 Windows 上 nats-stop 回退到 Kill 且必须可观测
+
+**状态**：已采纳
+
+`nats-server -sl stop=<pid>` 在 Windows 本地环境返回 `Access is denied.`。`fault.NatsProcess.StopGraceful` 会记录失败原因并回退到 Kill，保证进程最终停止；`Runner` 将回退写入 `events.jsonl` 的 `nats-stop-fallback` 事件和 `summary.json` 的 warnings，并继续完成重启与重连等待。Linux/WSL 环境可直接验证优雅停止路径；Windows 上的 warning 属于已知平台差异，不是框架 finding。
+
+## ADR-CL-004 heavy 场景提高 NATS 服务端 max_payload
+
+**状态**：已采纳
+
+heavy profile 包含 1 MiB 的 unary payload。NATS 默认 `max_payload` 为 1,048,576 字节，加上 protobuf/Connect/NATS 头后必然超限，因此 harness 在运行目录生成 `nats.conf`，以 `max_payload: 8388608` 启动基线 `nats-server`。后续的 `max_payload` 降级故障应显式重启为更低上限，而不是改变基线假设。
+
+## ADR-CL-005 同一账本双 oracle：strict 与 lenient
+
+**状态**：已采纳
+
+每次运行对同一份 `calls.jsonl`、metrics、micro 检查与资源快照运行两套判定：
+
+- strict 把错误码绑定到调用生命周期内重叠故障窗口的允许集合，故障结束宽限 1s；它用于发现契约精确性问题或较窄的失败模式。
+- lenient 只要求在故障重叠（含结束后 3s 宽限）内错误属于文档允许的传输类错误码集合，故障期外仍严格要求成功；它用于筛出高置信度框架 bug。
+
+两者都禁止：挂起、panic 逃逸、成功调用的内容/计数/顺序/metadata/trailer 不一致、恢复失败、metrics 生命周期不守恒、micro STATS 与 metrics 不一致、无界资源增长。
+
+不把“client metrics 的 Ended 数等于账本行数”作为硬规则：在流创建前失败（例如 `resource_exhausted`）的合法调用不会触发 `StreamStarted`，该规则会误报；保留 per-side 生命周期守恒与 micro STATS 对账。
+
+## ADR-CL-006 最终资源快照在释放 harness 账本后采样
+
+**状态**：已采纳
+
+最初最终 heap 快照会把 runner 自己保留的调用账本、故障窗口副本与 oracle 输入算作“增长”，heavy 短跑会因此误报 heap-growth。运行流程改为：先对账本执行调用/metrics/micro 判定，写出 micro 检查，释放 runner 与局部变量对账本/故障/检查切片的引用并 `runtime.GC()`，再采样最终资源并单独追加资源判定。这样快照衡量的是框架与运行时残留，而不是 harness 的观测数据。
+
+## ADR-CL-007 首版资源上界与初始 nats-server 行为
+
+**状态**：已采纳（待实测校准）
+
+默认 `WithMaxConcurrentCalls` 对被测框架保持默认行为；harness 在 mount 时显式传入 `WithMaxConcurrentCalls(4096)`，避免普通负载下人为触发资源上限，把资源上限留给后续专门的故障注入。资源基线严格阈值（goroutine 8 / fd 8 / heap 64 MiB）与宽松阈值（32 / 32 / 256 MiB）如在实际运行中出现误报，应先用 pprof 与账本确认是真实泄漏还是采样/运行时缓存，再调整并记录。
+
+## ADR-CL-008 时间与资源信息的可观测性
+
+**状态**：已采纳
+
+`events.jsonl` 记录相对运行开始的 `offset_ms`；`resources.json` 同时保存基线、最终、early/late metrics 与代理计数（accepts/cuts/rejected/bytes/active/dial_fails）；`calls.jsonl` 保存调用起止故障快照与耗时。故障窗口以 UTC 时间和 Unix 毫秒双份记录，供 oracle 与外部脚本使用。
+
+## 已知限制
+
+- 当前只实现单 NATS 实例与 5 种故障；3 节点集群/route、netem、ACL、慢消费者、配置重载、lame-duck、`max_payload` 降级、客户端侧故障与 burst 负载尚未实现。
+- `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
+- Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
+- fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
+- 同 seed 确定性覆盖拓扑、负载分布、payload 与抖动序列，但不保证 goroutine 调度和真实时间的逐次一致。
+- 端到端场景运行需要本地 `nats-server` 二进制，不在 `go test ./...` 中自动执行。

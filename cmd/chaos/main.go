@@ -1,0 +1,206 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command chaos runs fault-injection scenarios against connectnats-go.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+
+	"github.com/chenjpu/chaoslab/internal/engine"
+	"github.com/chenjpu/chaoslab/internal/model"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+const usageText = `chaoslab drives connectnats-go through load and infrastructure faults.
+
+Usage:
+  chaos list
+  chaos run [flags]
+
+Run flags:
+  --scenario       smoke | light | heavy (default "light")
+  --seed           deterministic seed (default 1)
+  --duration       load duration, for example 30s (default: profile)
+  --workers        concurrent load workers (default: profile)
+  --services       number of services, 5..10 (default: profile)
+  --call-timeout   per-call hard timeout (default: profile)
+  --settle         quiet time after the last fault before recovery probes (default: profile)
+  --faults         comma-separated fault list, "none", or omit for profile default
+  --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
+
+Faults:
+  proxy-delay, proxy-cut, nats-kill, nats-stop, service-shutdown
+
+A missing bin/nats-server(.exe) is an error; set CHAOS_NATS_SERVER to use another binary.
+`
+
+func run(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usageText)
+		return 2
+	}
+	switch args[0] {
+	case "list":
+		list()
+		return 0
+	case "run":
+		return runScenario(args[1:])
+	case "help", "-h", "--help":
+		fmt.Print(usageText)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "chaoslab: unknown command %q\n\n%s", args[0], usageText)
+		return 2
+	}
+}
+
+func list() {
+	fmt.Println("Scenarios:")
+	fmt.Println("  smoke   quick validation; default 20s, 6 workers, 5 services, proxy-delay + service-shutdown")
+	fmt.Println("  light   default 60s, 5-20 workers, 5-10 services, all default faults")
+	fmt.Println("  heavy   default 5m, 64-256 workers, 5-10 services, larger payloads and streams, all faults")
+	fmt.Println("  burst   reserved (not implemented in this slice)")
+	fmt.Println()
+	fmt.Println("Faults:")
+	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter")
+	fmt.Println("  proxy-cut         close and reject proxy connections, then restore")
+	fmt.Println("  nats-kill         SIGKILL nats-server, hold it down, restart, wait for reconnect")
+	fmt.Println("  nats-stop         graceful nats-server stop, hold it down, restart, wait for reconnect")
+	fmt.Println("  service-shutdown  Shutdown the primary mount under load, then remount it")
+}
+
+func runScenario(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	scenario := fs.String("scenario", "light", "scenario name")
+	seed := fs.Uint64("seed", 1, "deterministic seed")
+	duration := fs.Duration("duration", 0, "load duration")
+	workers := fs.Int("workers", 0, "load workers")
+	services := fs.Int("services", 0, "number of services (5..10)")
+	callTimeout := fs.Duration("call-timeout", 0, "per-call hard timeout")
+	settle := fs.Duration("settle", 0, "quiet time after the last fault before recovery")
+	faultSpec := fs.String("faults", "", "comma-separated faults, or none")
+	outDir := fs.String("out", "", "artifact directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "chaoslab: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	faultSet, err := parseFaults(*faultSpec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
+		return 2
+	}
+	cfg := model.Config{
+		Scenario:    *scenario,
+		Seed:        *seed,
+		Duration:    *duration,
+		Workers:     *workers,
+		Services:    *services,
+		CallTimeout: *callTimeout,
+		Settle:      *settle,
+		FaultSet:    faultSet,
+		OutDir:      *outDir,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	summary, runErr := engine.Run(ctx, cfg)
+	if summary.Config.OutDir != "" {
+		fmt.Printf("chaoslab: scenario=%s seed=%d workers=%d services=%d calls=%d wall=%.1fs\n",
+			summary.Scenario, summary.Seed, summary.Workers, summary.Services, summary.Calls, summary.DurationMS/1000)
+		fmt.Printf("oracle: strict=%s (%d) lenient=%s (%d)\n",
+			verdict(summary.StrictPassed), summary.StrictCount,
+			verdict(summary.LenientPassed), summary.LenientCount)
+		printFindings("lenient", summary.Oracle.Lenient, 15)
+		printFindings("strict", summary.Oracle.Strict, 15)
+		if len(summary.Warnings) > 0 {
+			fmt.Printf("warnings: %d\n", len(summary.Warnings))
+			for _, warning := range summary.Warnings {
+				fmt.Printf("  - %s\n", oneLine(warning))
+			}
+		}
+		fmt.Printf("artifacts: %s\n", summary.Config.OutDir)
+		fmt.Printf("report: %s\n", summary.Config.OutDir+"/report.md")
+	}
+	if runErr != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: run error: %v\n", runErr)
+		return 2
+	}
+	if !summary.StrictPassed || !summary.LenientPassed {
+		return 1
+	}
+	return 0
+}
+
+func parseFaults(spec string) ([]string, error) {
+	if spec == "" {
+		return nil, nil
+	}
+	if spec == "none" {
+		return []string{}, nil
+	}
+	parts := strings.Split(spec, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty fault name in %q", spec)
+		}
+		out = append(out, part)
+	}
+	return out, nil
+}
+
+func verdict(passed bool) string {
+	if passed {
+		return "PASS"
+	}
+	return "FAIL"
+}
+
+func printFindings(mode string, findings []model.Violation, limit int) {
+	if len(findings) == 0 {
+		return
+	}
+	fmt.Printf("%s findings: %d\n", mode, len(findings))
+	for i, v := range findings {
+		if i >= limit {
+			fmt.Printf("  ... %d more (see report.md / summary.json)\n", len(findings)-limit)
+			break
+		}
+		fmt.Printf("  [%s] call=%s procedure=%s: %s\n", v.Rule, v.CallID, v.Procedure, oneLine(v.Message))
+	}
+}
+
+func oneLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > 300 {
+		return s[:300] + "..."
+	}
+	return s
+}

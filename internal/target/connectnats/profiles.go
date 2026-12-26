@@ -1,0 +1,199 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/chenjpu/chaoslab/internal/model"
+	"github.com/chenjpu/chaoslab/internal/rng"
+)
+
+const (
+	oneMiB        = 1 << 20
+	heavyBigMax   = 257 << 10
+	burstReserved = "burst"
+	lightScenario = "light"
+	smokeScenario = "smoke"
+	heavyScenario = "heavy"
+)
+
+// workloadProfile is the per-level payload and stream mix.
+type workloadProfile struct {
+	name               string
+	smallUnaryMax      int
+	hugeUnaryPermille  int // >= 1 MiB
+	bigUnaryPermille   int // > small max, <= 257 KiB
+	streamPayloadMax   int
+	streamMin          int
+	streamMax          int
+	zeroStreamPermille int
+	specialPermille    int
+}
+
+var profiles = map[string]workloadProfile{
+	model.LevelSmoke: {
+		name:             model.LevelSmoke,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 512,
+		streamMin:        1,
+		streamMax:        6,
+		specialPermille:  50,
+	},
+	model.LevelLight: {
+		name:               model.LevelLight,
+		smallUnaryMax:      4096,
+		streamPayloadMax:   1024,
+		streamMin:          1,
+		streamMax:          8,
+		zeroStreamPermille: 100,
+		specialPermille:    50,
+	},
+	model.LevelHeavy: {
+		name:               model.LevelHeavy,
+		smallUnaryMax:      4096,
+		hugeUnaryPermille:  20,
+		bigUnaryPermille:   400,
+		streamPayloadMax:   2048,
+		streamMin:          10,
+		streamMax:          200,
+		zeroStreamPermille: 20,
+		specialPermille:    50,
+	},
+}
+
+// ResolveConfig fills profile defaults and validates values. The zero FaultSet
+// selects the scenario default; a non-nil empty slice disables faults.
+func ResolveConfig(cfg model.Config) (model.Config, error) {
+	if cfg.Scenario == "" {
+		cfg.Scenario = lightScenario
+	}
+	switch cfg.Scenario {
+	case smokeScenario:
+		cfg.Level = model.LevelSmoke
+	case lightScenario:
+		cfg.Level = model.LevelLight
+	case heavyScenario:
+		cfg.Level = model.LevelHeavy
+	case burstReserved:
+		return cfg, fmt.Errorf("scenario %q is reserved and not implemented in this slice", cfg.Scenario)
+	default:
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, or heavy)", cfg.Scenario)
+	}
+	if _, ok := profiles[cfg.Level]; !ok {
+		return cfg, fmt.Errorf("unsupported level %q", cfg.Level)
+	}
+	r := rng.New(rng.SeedFor(cfg.Seed, "config:"+cfg.Scenario))
+	if cfg.Duration == 0 {
+		switch cfg.Level {
+		case model.LevelSmoke:
+			cfg.Duration = 20 * time.Second
+		case model.LevelLight:
+			cfg.Duration = 60 * time.Second
+		case model.LevelHeavy:
+			cfg.Duration = 5 * time.Minute
+		}
+	}
+	if cfg.Duration < 5*time.Second {
+		return cfg, fmt.Errorf("duration %v is too short; need at least 5s", cfg.Duration)
+	}
+	if cfg.Workers == 0 {
+		switch cfg.Level {
+		case model.LevelSmoke:
+			cfg.Workers = 6
+		case model.LevelLight:
+			cfg.Workers = r.Range(5, 20)
+		case model.LevelHeavy:
+			cfg.Workers = r.Range(64, 256)
+		}
+	}
+	if cfg.Workers < 1 || cfg.Workers > 2048 {
+		return cfg, fmt.Errorf("workers %d out of range [1, 2048]", cfg.Workers)
+	}
+	if cfg.Services == 0 {
+		switch cfg.Level {
+		case model.LevelSmoke:
+			cfg.Services = 5
+		default:
+			cfg.Services = r.Range(5, 10)
+		}
+	}
+	if cfg.Services < 5 || cfg.Services > 10 {
+		return cfg, fmt.Errorf("services %d out of range [5, 10]", cfg.Services)
+	}
+	if cfg.CallTimeout == 0 {
+		switch cfg.Level {
+		case model.LevelSmoke, model.LevelLight:
+			cfg.CallTimeout = 8 * time.Second
+		case model.LevelHeavy:
+			cfg.CallTimeout = 30 * time.Second
+		}
+	}
+	if cfg.CallTimeout < time.Second {
+		return cfg, fmt.Errorf("call timeout %v is too short; need at least 1s", cfg.CallTimeout)
+	}
+	if cfg.Settle == 0 {
+		switch cfg.Level {
+		case model.LevelSmoke:
+			cfg.Settle = 1 * time.Second
+		case model.LevelLight:
+			cfg.Settle = 2 * time.Second
+		case model.LevelHeavy:
+			cfg.Settle = 3 * time.Second
+		}
+	}
+	if cfg.FaultSet == nil {
+		switch cfg.Level {
+		case model.LevelSmoke:
+			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
+		default:
+			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
+		}
+	}
+	for _, kind := range cfg.FaultSet {
+		if !knownFault(kind) {
+			return cfg, fmt.Errorf("unknown fault %q", kind)
+		}
+	}
+	return cfg, nil
+}
+
+func knownFault(kind string) bool {
+	switch kind {
+	case "proxy-delay", "proxy-cut", "nats-kill", "nats-stop", "service-shutdown":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p workloadProfile) pickUnarySize(r *rng.RNG) int {
+	roll := r.IntN(1000)
+	if p.hugeUnaryPermille > 0 && roll < p.hugeUnaryPermille {
+		return oneMiB
+	}
+	if p.bigUnaryPermille > 0 && roll < p.bigUnaryPermille {
+		return r.Range(p.smallUnaryMax+1, heavyBigMax)
+	}
+	return r.IntN(p.smallUnaryMax + 1)
+}
+
+func (p workloadProfile) pickStreamCount(r *rng.RNG) int {
+	if p.zeroStreamPermille > 0 && r.IntN(1000) < p.zeroStreamPermille {
+		return 0
+	}
+	return r.Range(p.streamMin, p.streamMax)
+}

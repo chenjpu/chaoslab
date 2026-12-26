@@ -1,0 +1,551 @@
+// Copyright 2026 chenjpu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package connectnats
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/chenjpu/chaoslab/internal/fault"
+	"github.com/chenjpu/chaoslab/internal/model"
+	"github.com/chenjpu/chaoslab/internal/oracle"
+	"github.com/chenjpu/chaoslab/internal/resource"
+	"github.com/chenjpu/chaoslab/internal/rng"
+)
+
+const (
+	faultProxyDelay      = "proxy-delay"
+	faultProxyCut        = "proxy-cut"
+	faultNatsKill        = "nats-kill"
+	faultNatsStop        = "nats-stop"
+	faultServiceShutdown = "service-shutdown"
+)
+
+type scheduledFault struct {
+	kind   string
+	offset time.Duration
+	window time.Duration
+}
+
+type resourceReport struct {
+	Baseline     model.ResourceSnapshot `json:"baseline"`
+	Final        model.ResourceSnapshot `json:"final"`
+	EarlyMetrics model.MetricsSnapshot  `json:"early_metrics"`
+	LateMetrics  model.MetricsSnapshot  `json:"late_metrics"`
+	Proxy        *fault.Stats           `json:"proxy,omitempty"`
+}
+
+// Run executes the complete scenario and returns the run summary. It tears
+// down whatever was created even when a phase fails, so callers can always
+// inspect the artifacts written before the failure.
+func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
+	r.startedAt = time.Now().UTC()
+	r.setPhase("baseline")
+	baseline := resource.Snapshot("baseline")
+
+	var runErr error
+	if err := r.setup(ctx); err != nil {
+		runErr = fmt.Errorf("setup: %w", err)
+		r.warn(runErr.Error())
+	} else if err := r.execute(ctx); err != nil {
+		runErr = err
+		r.warn(err.Error())
+	}
+
+	if err := r.teardown(); err != nil {
+		if runErr == nil {
+			runErr = fmt.Errorf("teardown: %w", err)
+		}
+		r.warn("teardown: " + err.Error())
+	}
+	r.waitGoroutines(baseline.Goroutines, 2*time.Second)
+	r.setPhase("finished")
+	calls := r.snapshotCalls()
+	faults := r.snapshotFaults()
+	checks := r.snapshotChecks()
+	outcomes := make(map[string]int)
+	for _, call := range calls {
+		outcomes[call.Outcome]++
+	}
+	callCount := len(calls)
+
+	report := oracle.EvaluateObserved(oracle.Input{
+		Calls:       calls,
+		Faults:      faults,
+		MicroChecks: checks,
+		Early:       r.earlyMetrics,
+		Late:        r.lateMetrics,
+	})
+	if checks == nil {
+		checks = make([]model.MicroCheck, 0)
+	}
+	if err := r.store.WriteJSON("micro-checks.json", checks); err != nil {
+		r.warn("artifact: micro-checks.json: " + err.Error())
+	}
+
+	// Drop every reference the run kept to its ledger, including the local
+	// slices, so the final resource snapshot measures what the framework and
+	// runtime retained rather than this harness's own records.
+	r.releaseRunState()
+	calls, checks = nil, nil
+	runtime.GC()
+
+	final := resource.Snapshot("final")
+	resourceVerdict := oracle.EvaluateResources(baseline, final)
+	report.Strict = append(report.Strict, resourceVerdict.Strict...)
+	report.Lenient = append(report.Lenient, resourceVerdict.Lenient...)
+	summary := r.buildSummary(r.startedAt, report, callCount, outcomes, faults)
+
+	resources := resourceReport{
+		Baseline:     baseline,
+		Final:        final,
+		EarlyMetrics: r.earlyMetrics,
+		LateMetrics:  r.lateMetrics,
+	}
+	if r.proxy != nil {
+		stats := r.proxy.Stats()
+		resources.Proxy = &stats
+	}
+	if err := r.store.WriteJSON("resources.json", resources); err != nil {
+		r.warn("artifact: resources.json: " + err.Error())
+	}
+	if err := r.store.WriteGoroutines("goroutines.txt"); err != nil {
+		r.warn("artifact: goroutines.txt: " + err.Error())
+	}
+	faults = nil
+	runtime.GC()
+	if err := r.store.WriteHeap("heap.pprof"); err != nil {
+		r.warn("artifact: heap.pprof: " + err.Error())
+	}
+
+	return summary, runErr
+}
+
+func (r *Runner) execute(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	r.setPhase("probe")
+	r.event("probe", "phase-begin", "initial functional probes", nil)
+	if err := r.runProbeSet(ctx, "probe", "init", true, true); err != nil {
+		return err
+	}
+	r.waitQuiescent(3 * time.Second)
+	r.runMicroChecks("initial", "")
+	r.event("probe", "phase-end", "initial functional probes complete", map[string]any{
+		"ledger_rows": r.ledgerRows.Load(),
+	})
+	r.earlyMetrics = r.metrics.Snapshot("early", int(r.ledgerRows.Load()))
+	if err := r.store.WriteJSON("metrics-early.json", r.earlyMetrics); err != nil {
+		r.warn("artifact: metrics-early.json: " + err.Error())
+	}
+
+	r.setPhase("load")
+	r.event("load", "phase-begin", "concurrent load started", map[string]any{
+		"workers":      r.cfg.Workers,
+		"duration":     r.cfg.Duration.String(),
+		"faults":       append([]string(nil), r.cfg.FaultSet...),
+		"services":     len(r.topo.Services),
+		"stream_range": fmt.Sprintf("%d-%d", r.profile.streamMin, r.profile.streamMax),
+	})
+	if err := r.runLoad(ctx); err != nil {
+		return err
+	}
+	r.waitQuiescent(5 * time.Second)
+	r.event("load", "phase-end", "concurrent load drained", map[string]any{
+		"ledger_rows": r.ledgerRows.Load(),
+	})
+
+	lastFaultEnd := model.FaultWindowsEnd(r.snapshotFaults())
+	if !lastFaultEnd.IsZero() {
+		wait := time.Until(lastFaultEnd.Add(r.cfg.Settle))
+		if wait > 0 {
+			r.event("recovery", "settle", "waiting for the recovery grace period", map[string]any{
+				"settle": r.cfg.Settle.String(),
+			})
+			if err := sleepCtx(ctx, wait); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	r.setPhase("recovery")
+	r.event("recovery", "phase-begin", "post-fault recovery probes", nil)
+	if err := r.runProbeSet(ctx, "recovery", "", true, false); err != nil {
+		return err
+	}
+	r.waitQuiescent(3 * time.Second)
+	r.event("recovery", "phase-end", "post-fault recovery probes complete", map[string]any{
+		"ledger_rows": r.ledgerRows.Load(),
+	})
+
+	r.setPhase("post")
+	r.event("post", "phase-begin", "post-fault failure-behavior probes", nil)
+	if err := r.runProbeSet(ctx, "post", "", false, true); err != nil {
+		return err
+	}
+	r.waitQuiescent(3 * time.Second)
+	r.event("post", "phase-end", "post-fault failure-behavior probes complete", map[string]any{
+		"ledger_rows": r.ledgerRows.Load(),
+	})
+
+	r.setPhase("final")
+	if err := r.waitConnected(3 * time.Second); err != nil {
+		r.warn("final: " + err.Error())
+	}
+	finalSide := ""
+	if state := r.currentMount(mountPrimary); state != nil {
+		finalSide = state.side
+	}
+	r.runMicroChecks("final", finalSide)
+	r.waitQuiescent(time.Second)
+	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
+	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
+		r.warn("artifact: metrics-late.json: " + err.Error())
+	}
+	return nil
+}
+
+// runProbeSet runs deterministic, sequential calls over either the normal
+// methods, the failure-behavior methods, or both.
+func (r *Runner) runProbeSet(ctx context.Context, phase, prefix string, normal, extras bool) error {
+	for si := range r.topo.Services {
+		service := &r.topo.Services[si]
+		for mi := range service.Methods {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			method := &service.Methods[mi]
+			if method.Behavior == model.BehaviorNormal {
+				if !normal {
+					continue
+				}
+			} else if !extras {
+				continue
+			}
+			suffix := service.Token + "-" + method.Name
+			if prefix != "" {
+				suffix = prefix + "-" + suffix
+			}
+			payloadSize := 64 + (si*7+mi*13)%97
+			streamCount := 1
+			switch method.Shape {
+			case model.ShapeServer:
+				streamCount = 4 + (si+mi)%3
+			case model.ShapeClient, model.ShapeBidi:
+				streamCount = 3 + (si+mi)%3
+			}
+			plan := r.directPlan(phase, suffix, si, mi, payloadSize, streamCount, 64)
+			r.executeCall(plan)
+		}
+	}
+	return nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func sleepUntil(ctx context.Context, at time.Time) error {
+	return sleepCtx(ctx, time.Until(at))
+}
+
+func (r *Runner) buildFaultSchedule() []scheduledFault {
+	if len(r.cfg.FaultSet) == 0 {
+		return nil
+	}
+	duration := r.cfg.Duration
+	warm := duration * 10 / 100
+	tail := duration * 12 / 100
+	usable := duration - warm - tail
+	slot := usable / time.Duration(len(r.cfg.FaultSet))
+	window := slot * 55 / 100
+	if window > 15*time.Second {
+		window = 15 * time.Second
+	}
+	if window < 250*time.Millisecond {
+		window = 250 * time.Millisecond
+	}
+	if window > slot {
+		window = slot
+	}
+	schedule := make([]scheduledFault, 0, len(r.cfg.FaultSet))
+	for i, kind := range r.cfg.FaultSet {
+		offset := warm + time.Duration(i)*slot + (slot-window)/2
+		schedule = append(schedule, scheduledFault{kind: kind, offset: offset, window: window})
+	}
+	return schedule
+}
+
+func (r *Runner) runLoad(ctx context.Context) error {
+	schedule := r.buildFaultSchedule()
+	loadStart := time.Now()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < r.cfg.Workers; i++ {
+		worker := &loadWorker{
+			id:       i,
+			rng:      rng.New(rng.SeedFor(r.cfg.Seed, fmt.Sprintf("load:%s:%s:%d", r.cfg.Scenario, r.cfg.Level, i))),
+			services: r.topo.Services,
+		}
+		wg.Add(1)
+		go func(w *loadWorker) {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ctx.Done():
+					return
+				default:
+				}
+				plan := w.next(r.profile)
+				r.executeCall(plan)
+			}
+		}(worker)
+	}
+
+	faultDone := make(chan struct{})
+	var faultErr error
+	go func() {
+		defer close(faultDone)
+		for _, item := range schedule {
+			if err := sleepUntil(ctx, loadStart.Add(item.offset)); err != nil {
+				return
+			}
+			if err := r.runFault(ctx, item.kind, item.window); err != nil {
+				faultErr = err
+				return
+			}
+		}
+	}()
+
+	timer := time.NewTimer(time.Until(loadStart.Add(r.cfg.Duration)))
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	timer.Stop()
+	close(stop)
+	wg.Wait()
+	<-faultDone
+
+	if faultErr != nil && !errors.Is(faultErr, context.Canceled) {
+		return fmt.Errorf("fault injection: %w", faultErr)
+	}
+	return ctx.Err()
+}
+
+func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration) error {
+	started := time.Now().UTC()
+	seq := r.faultSeq.Add(1)
+	win := model.FaultWindow{
+		ID:            fmt.Sprintf("fault-%02d-%s", seq, kind),
+		Kind:          kind,
+		Target:        r.faultTarget(kind),
+		StartedAt:     started,
+		StartedUnixMS: started.UnixMilli(),
+	}
+	r.beginFault(kind)
+	r.event("load", "fault-begin", kind, map[string]any{
+		"id":      win.ID,
+		"target":  win.Target,
+		"planned": active.String(),
+	})
+
+	var err error
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("fault %s panicked: %v", kind, p)
+			}
+		}()
+		err = r.applyFault(ctx, kind, active)
+	}()
+
+	ended := time.Now().UTC()
+	win.EndedAt = ended
+	win.EndedUnixMS = ended.UnixMilli()
+	win.DurationMS = float64(ended.Sub(started).Microseconds()) / 1000
+	if err != nil {
+		win.Error = err.Error()
+		if !errors.Is(err, context.Canceled) {
+			r.warn("fault " + kind + ": " + err.Error())
+		}
+	}
+	r.endFault(kind)
+	r.recordFault(win)
+	r.event("load", "fault-end", kind, map[string]any{
+		"id":          win.ID,
+		"duration_ms": win.DurationMS,
+		"error":       win.Error,
+	})
+	return err
+}
+
+func (r *Runner) faultTarget(kind string) string {
+	switch kind {
+	case faultProxyDelay, faultProxyCut:
+		return "proxy:nats-link"
+	case faultNatsKill, faultNatsStop:
+		return "nats-server"
+	case faultServiceShutdown:
+		return "mount:" + mountPrimary
+	default:
+		return "unknown"
+	}
+}
+
+func (r *Runner) applyFault(ctx context.Context, kind string, active time.Duration) error {
+	switch kind {
+	case faultProxyDelay:
+		r.proxy.SetLatency(75 * time.Millisecond)
+		r.proxy.SetJitter(50 * time.Millisecond)
+		defer r.proxy.ResetLink()
+		return sleepCtx(ctx, active)
+	case faultProxyCut:
+		r.proxy.Cut()
+		defer r.proxy.Restore()
+		return sleepCtx(ctx, active)
+	case faultNatsKill:
+		return r.restartNats(ctx, active, false)
+	case faultNatsStop:
+		return r.restartNats(ctx, active, true)
+	case faultServiceShutdown:
+		return r.remountAfterShutdown(ctx, active)
+	default:
+		return fmt.Errorf("unknown fault %q", kind)
+	}
+}
+
+func faultDownDuration(active time.Duration) time.Duration {
+	down := active * 60 / 100
+	if down > 6*time.Second {
+		down = 6 * time.Second
+	}
+	if down < 200*time.Millisecond {
+		down = 200 * time.Millisecond
+	}
+	return down
+}
+
+func (r *Runner) restartNats(ctx context.Context, active time.Duration, graceful bool) error {
+	if r.natsProc == nil {
+		return errors.New("nats-server process is not running")
+	}
+	down := faultDownDuration(active)
+	pid := r.natsProc.Pid()
+	started := time.Now()
+	if graceful {
+		if err := r.natsProc.StopGraceful(2 * time.Second); err != nil {
+			r.event("load", "nats-stop-fallback", err.Error(), map[string]any{"pid": pid})
+			r.warn("nats-stop: " + err.Error())
+		}
+	} else if err := r.natsProc.Kill(); err != nil {
+		return fmt.Errorf("kill nats-server pid %d: %w", pid, err)
+	}
+	r.event("load", "nats-down", "nats-server stopped", map[string]any{
+		"pid":      pid,
+		"graceful": graceful,
+		"down":     down.String(),
+	})
+	if err := sleepCtx(ctx, down); err != nil {
+		if restartErr := r.natsProc.Restart(10 * time.Second); restartErr != nil {
+			return errors.Join(err, restartErr)
+		}
+		_ = r.waitConnected(5 * time.Second)
+		return err
+	}
+	if err := r.natsProc.Restart(10 * time.Second); err != nil {
+		return fmt.Errorf("restart nats-server: %w", err)
+	}
+	r.event("load", "nats-up", "nats-server restarted", map[string]any{
+		"pid":       r.natsProc.Pid(),
+		"restarted": time.Since(started).String(),
+	})
+	if err := r.waitConnected(5 * time.Second); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *Runner) remountAfterShutdown(ctx context.Context, active time.Duration) error {
+	var errs []error
+	if err := r.shutdownMount(mountPrimary); err != nil {
+		errs = append(errs, err)
+	}
+	downErr := sleepCtx(ctx, active)
+	started := time.Now()
+	state, mountErr := r.mountOne(mountPrimary, allServiceIndexes(len(r.topo.Services)), true)
+	if mountErr != nil {
+		errs = append(errs, mountErr)
+	} else {
+		r.event("load", "remount", "primary mount restored", map[string]any{
+			"side":       state.side,
+			"elapsed_ms": float64(time.Since(started).Microseconds()) / 1000,
+		})
+	}
+	if downErr != nil {
+		errs = append(errs, downErr)
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Runner) shutdownMount(name string) error {
+	state := r.currentMount(name)
+	if state == nil || state.service == nil {
+		return fmt.Errorf("mount %s is not running", name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := state.service.Shutdown(ctx)
+	r.event("load", "mount-shutdown", "service mount shut down", map[string]any{
+		"mount":      name,
+		"side":       state.side,
+		"elapsed_ms": float64(time.Since(started).Microseconds()) / 1000,
+		"error":      errorString(err),
+	})
+	if err != nil {
+		return fmt.Errorf("shutdown mount %s: %w", name, err)
+	}
+	return nil
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
