@@ -305,6 +305,49 @@ func (r *Runner) setup(ctx context.Context) error {
 		return err
 	}
 	r.proxy = proxy
+	if len(r.cfg.FrameFaults) > 0 {
+		rules := make([]fault.FrameFault, 0, len(r.cfg.FrameFaults))
+		for _, spec := range r.cfg.FrameFaults {
+			rule, parseErr := fault.ParseFrameFault(spec)
+			if parseErr != nil {
+				return fmt.Errorf("frame fault rule %q: %w", spec, parseErr)
+			}
+			rules = append(rules, rule)
+		}
+		proxy.SetFrameFaults(rules)
+		armed := false
+		for _, rule := range rules {
+			if rule.ArmAt != "" {
+				armed = true
+				break
+			}
+		}
+		if armed {
+			proxy.SetMilestoneHandler(func(event fault.MilestoneEvent) {
+				relevant := false
+				for _, rule := range rules {
+					if rule.MatchesEvent(event) {
+						relevant = true
+						break
+					}
+				}
+				if !relevant {
+					return
+				}
+				r.event("load", "milestone", string(event.Name), map[string]any{
+					"direction": event.Direction.String(),
+					"procedure": event.Procedure,
+					"method":    event.Method,
+					"stream":    event.Stream,
+					"frame":     event.Frame,
+					"subject":   event.Subject,
+				})
+			})
+		}
+		r.event("setup", "frame-faults", "frame-level fault rules installed", map[string]any{
+			"rules": append([]string(nil), r.cfg.FrameFaults...),
+		})
+	}
 	r.event("setup", "proxy-started", "loopback fault proxy is listening", map[string]any{
 		"url": proxy.URL(),
 	})

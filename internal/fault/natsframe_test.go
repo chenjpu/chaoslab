@@ -32,13 +32,20 @@ func buildHMSGFrame(frame, body string) []byte {
 
 func TestParseWireUnitExtractsConnectFrame(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  []byte
-		want string
+		name        string
+		raw         []byte
+		want        string
+		wantSubject string
+		wantReply   string
 	}{
-		{name: "hpub open", raw: buildHPUBFrame("open", `{"x":1}`), want: "open"},
-		{name: "hmsg ready", raw: buildHMSGFrame("ready", "hello"), want: "ready"},
-		{name: "hpub cancel", raw: buildHPUBFrame("cancel", ""), want: "cancel"},
+		{name: "hpub open", raw: buildHPUBFrame("open", `{"x":1}`), want: "open", wantSubject: "test.subject"},
+		{name: "hmsg ready", raw: buildHMSGFrame("ready", "hello"), want: "ready", wantSubject: "test.subject"},
+		{name: "hpub cancel", raw: buildHPUBFrame("cancel", ""), want: "cancel", wantSubject: "test.subject"},
+		{name: "hpub with reply", raw: buildFrame("HPUB", "subject.with.reply", "_INBOX.tok.resp", []headerField{
+			{key: "Connect-Frame", value: "open"},
+			{key: "Connect-Stream", value: "tok"},
+			{key: "Connect-Procedure", value: "/svc01/Count"},
+		}, "body"), want: "open", wantSubject: "subject.with.reply", wantReply: "_INBOX.tok.resp"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,6 +58,9 @@ func TestParseWireUnitExtractsConnectFrame(t *testing.T) {
 			}
 			if !unit.hasFrame || unit.frame != tc.want {
 				t.Fatalf("unit = %+v, want frame %q", unit, tc.want)
+			}
+			if unit.subject != tc.wantSubject || unit.reply != tc.wantReply {
+				t.Fatalf("subject/reply = %q/%q, want %q/%q", unit.subject, unit.reply, tc.wantSubject, tc.wantReply)
 			}
 		})
 	}

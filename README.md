@@ -44,6 +44,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--call-timeout`：单次调用硬超时；省略时 smoke/light 8s、heavy 30s。
 - `--settle`：最后一个故障结束后的静默等待；省略时 smoke 1s、light 2s、heavy 3s。
 - `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
+- `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
@@ -83,7 +84,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 每个故障窗口期间，除负载 worker 外还有 `faultProbeLoop` 持续发送 unary/client-stream/server-stream/bidi 探针（`max-payload` 窗口额外发送 96 KiB 超限探针），保证短窗口或断连导致 worker 被占满时仍有每类调用落在窗口内；`probeWG` 在 teardown 前等待这些探针结束。每个故障结束后会等待 `--settle`，再执行恢复探针、96 KiB 大消息恢复探针与失败行为探针。故障窗口记录在 `faults.jsonl`，失败/恢复过程记录在 `events.jsonl`。
 
-代理还提供帧级故障 API（供定向复现/场景调用，`--faults` CLI 集成留给后续场景任务）：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`，可按方向与帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）执行 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`，并支持 `Delay`、`ChunkSize` 与 `Count`；`ClearFrameFaults` 恢复原始转发。非 NATS 流量与未完成控制行会按透传处理。
+代理还提供帧级故障 API 与 `--frame-faults` CLI 规则：`Proxy.SetFrameFaults` 解析 NATS `HPUB`/`HMSG` 中的 `Connect-Frame`、`Connect-Procedure`、`Connect-Stream` 与 `Connect-Request-Subject`，并跨帧关联 stream token → procedure/method；可按方向、帧名（`open`/`ready`/`headers`/`msg`/`credit`/`ping`/`close-send`/`end`/`cancel`）、procedure、method 与 stream 过滤。动作支持 `FrameDelay`、`FrameDrop`、`FrameDuplicate`、`FrameReorder`、`FramePartial`；可配置 `Delay`、`ChunkSize`、`Count`，以及 `ArmAt`（在 `open`/`ready`/`first-msg`/`close-send`/`end`/`cancel` 里程碑被同 stream 观察到后才启用规则）；`SetMilestoneHandler` 可订阅里程碑事件，启用 `arm_at` 时 Runner 只把命中规则的里程碑写入 `events.jsonl`。非 NATS 流量与未完成控制行按透传处理。示例：`--frame-faults 'direction=s2c,action=delay,frames=ready,procedures=/svc01/Count,delay=10ms,arm_at=open; direction=c2s,action=drop,frames=cancel,methods=Echo,count=1'`。
 
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、慢消费者、客户端回调 panic 与更细的 `Close` 语义、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 

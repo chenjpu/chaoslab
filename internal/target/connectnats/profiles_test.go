@@ -64,6 +64,7 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"short duration", model.Config{Scenario: "smoke", Duration: time.Second}},
 		{"bad service count", model.Config{Scenario: "smoke", Services: 4}},
 		{"unknown fault", model.Config{Scenario: "smoke", FaultSet: []string{"proxy-delay", "meteor"}}},
+		{"invalid frame fault", model.Config{Scenario: "smoke", FrameFaults: []string{"action=drop,meteor=1"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

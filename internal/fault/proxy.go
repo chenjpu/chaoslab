@@ -39,22 +39,23 @@ type Proxy struct {
 	done     chan struct{}
 	wg       sync.WaitGroup
 
-	mu         sync.Mutex
-	delayC2S   time.Duration // client -> upstream server
-	delayS2C   time.Duration // upstream server -> client
-	jitter     time.Duration
-	rate       int64 // bytes per second per direction; zero is unlimited
-	frameRules []frameRule
-	cut        bool
-	closed     bool
-	conns      map[net.Conn]struct{}
-	rand       *rng.RNG
-	accepts    int64
-	cuts       int64
-	rejected   int64
-	bytes      int64
-	active     int64
-	dialFails  int64
+	mu               sync.Mutex
+	delayC2S         time.Duration // client -> upstream server
+	delayS2C         time.Duration // upstream server -> client
+	jitter           time.Duration
+	rate             int64 // bytes per second per direction; zero is unlimited
+	frameRules       []frameRule
+	milestoneHandler func(MilestoneEvent)
+	cut              bool
+	closed           bool
+	conns            map[net.Conn]struct{}
+	rand             *rng.RNG
+	accepts          int64
+	cuts             int64
+	rejected         int64
+	bytes            int64
+	active           int64
+	dialFails        int64
 }
 
 // Direction identifies one half of a proxied TCP connection.
@@ -68,6 +69,20 @@ const (
 	// DirectionBoth matches either direction in a FrameFault rule.
 	DirectionBoth
 )
+
+// String returns the short direction name used in rules and events.
+func (d Direction) String() string {
+	switch d {
+	case ClientToServer:
+		return "c2s"
+	case ServerToClient:
+		return "s2c"
+	case DirectionBoth:
+		return "both"
+	default:
+		return fmt.Sprintf("direction(%d)", uint8(d))
+	}
+}
 
 // NewProxy starts a proxy in front of targetURL and returns once it accepts.
 func NewProxy(name, targetURL string, seed uint64) (*Proxy, error) {
@@ -153,9 +168,10 @@ func (p *Proxy) SetFrameFaults(rules []FrameFault) {
 	p.mu.Lock()
 	p.frameRules = make([]frameRule, 0, len(rules))
 	for _, rule := range rules {
-		if rule.Frames != nil {
-			rule.Frames = append([]string(nil), rule.Frames...)
-		}
+		rule.Frames = append([]string(nil), rule.Frames...)
+		rule.Procedures = append([]string(nil), rule.Procedures...)
+		rule.Methods = append([]string(nil), rule.Methods...)
+		rule.Streams = append([]string(nil), rule.Streams...)
 		remaining := int64(-1)
 		if rule.Count > 0 {
 			remaining = rule.Count
@@ -172,8 +188,23 @@ func (p *Proxy) ClearFrameFaults() {
 	p.mu.Unlock()
 }
 
+// SetMilestoneHandler installs an optional callback for lifecycle milestones
+// observed on proxied connections. The callback runs on the proxy pipe
+// goroutine and should return quickly; pass nil to clear it.
+func (p *Proxy) SetMilestoneHandler(handler func(MilestoneEvent)) {
+	p.mu.Lock()
+	p.milestoneHandler = handler
+	p.mu.Unlock()
+}
+
+func (p *Proxy) milestoneCallback() func(MilestoneEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.milestoneHandler
+}
+
 // takeFrameFault consumes one match from the first applicable rule.
-func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction) (FrameFault, bool) {
+func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction, state *connState) (FrameFault, bool) {
 	if !unit.hasFrame {
 		return FrameFault{}, false
 	}
@@ -188,6 +219,14 @@ func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction) (FrameFault, 
 			continue
 		}
 		if !frameMatches(rule.fault.Frames, unit.frame) {
+			continue
+		}
+		if !filterMatches(rule.fault.Procedures, unit.procedure) ||
+			!filterMatches(rule.fault.Methods, unit.method) ||
+			!filterMatches(rule.fault.Streams, unit.stream) {
+			continue
+		}
+		if rule.fault.ArmAt != "" && !state.hasMilestone(unit.stream, rule.fault.ArmAt) {
 			continue
 		}
 		if rule.remaining > 0 {
@@ -336,14 +375,15 @@ func (p *Proxy) handle(client net.Conn) {
 		atomic.AddInt64(&p.active, -1)
 		p.closeConn(upstream)
 	}()
+	state := newConnState()
 	done := make(chan struct{})
 	go func() {
-		p.pipe(upstream, client, ClientToServer)
+		p.pipe(upstream, client, ClientToServer, state)
 		_ = client.Close()
 		_ = upstream.Close()
 		close(done)
 	}()
-	p.pipe(client, upstream, ServerToClient)
+	p.pipe(client, upstream, ServerToClient, state)
 	_ = client.Close()
 	_ = upstream.Close()
 	<-done
@@ -373,7 +413,7 @@ func (p *Proxy) wait(extra time.Duration) bool {
 // pipe forwards one direction of a proxied connection. It parses NATS units so
 // frame-level rules can delay, drop, duplicate, reorder, or split matched
 // Connect frames; non-NATS traffic passes through unchanged.
-func (p *Proxy) pipe(dst, src net.Conn, direction Direction) {
+func (p *Proxy) pipe(dst, src net.Conn, direction Direction, state *connState) {
 	readBuf := make([]byte, 32<<10)
 	var pending []byte
 	var held []byte
@@ -388,7 +428,7 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction) {
 	}
 
 	handleUnit := func(raw []byte, unit wireUnit) error {
-		rule, matched := p.takeFrameFault(unit, direction)
+		rule, matched := p.takeFrameFault(unit, direction, state)
 		if !matched {
 			if err := p.writeUnit(dst, raw, direction); err != nil {
 				return err
@@ -454,6 +494,13 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction) {
 					}
 					pending = pending[:0]
 				case wireComplete:
+					if unit.hasFrame || unit.procedure != "" {
+						if event, observed := state.enrich(&unit, direction); observed {
+							if handler := p.milestoneCallback(); handler != nil {
+								handler(event)
+							}
+						}
+					}
 					raw := pending[:consumed]
 					if err := handleUnit(raw, unit); err != nil {
 						return

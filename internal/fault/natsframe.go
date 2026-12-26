@@ -41,15 +41,22 @@ const (
 
 // FrameFault describes one frame-level fault rule. Frames holds Connect-Frame
 // values such as "ready", "headers", "msg", "credit", "end", or "cancel"; an
-// empty list matches any message carrying Connect-Frame. Count limits how many
-// matched messages are affected; zero means unlimited.
+// empty list matches any message carrying Connect-Frame. Procedures, Methods,
+// and Streams further narrow the match; empty lists match anything. ArmAt makes
+// the rule eligible only after that lifecycle milestone was observed for the
+// matched stream. Count limits how many matched messages are affected; zero
+// means unlimited.
 type FrameFault struct {
-	Action    FrameAction
-	Direction Direction
-	Frames    []string
-	Delay     time.Duration
-	ChunkSize int
-	Count     int64
+	Action     FrameAction
+	Direction  Direction
+	Frames     []string
+	Procedures []string
+	Methods    []string
+	Streams    []string
+	ArmAt      Milestone
+	Delay      time.Duration
+	ChunkSize  int
+	Count      int64
 }
 
 type frameRule struct {
@@ -57,11 +64,19 @@ type frameRule struct {
 	remaining int64 // -1 unlimited; >0 remaining matches; 0 exhausted
 }
 
-// wireUnit is the small amount of metadata parseWireUnit needs to expose for
-// one NATS protocol unit. The raw bytes stay in the caller's buffer.
+// wireUnit is the metadata parseWireUnit exposes for one NATS protocol unit.
+// The raw bytes stay in the caller's buffer. stream/procedure/method are
+// filled by connState.enrich from headers, NATS subjects, and prior frames.
 type wireUnit struct {
-	frame    string
-	hasFrame bool
+	frame          string
+	hasFrame       bool
+	subject        string
+	reply          string
+	procedure      string
+	streamHeader   string
+	requestSubject string
+	stream         string
+	method         string
 }
 
 type wireParseStatus uint8
@@ -136,9 +151,28 @@ func parseWireUnit(data []byte) (wireUnit, int, wireParseStatus) {
 		return wireUnit{}, len(data), wirePassthrough
 	}
 	var unit wireUnit
+	unit.subject = string(fields[1])
+	switch command {
+	case "PUB":
+		if len(fields) == 4 {
+			unit.reply = string(fields[2])
+		}
+	case "HPUB":
+		if len(fields) == 5 {
+			unit.reply = string(fields[2])
+		}
+	case "MSG":
+		if len(fields) == 5 {
+			unit.reply = string(fields[3])
+		}
+	case "HMSG":
+		if len(fields) == 6 {
+			unit.reply = string(fields[3])
+		}
+	}
 	if headerLen > 0 {
 		block := data[payloadStart : payloadStart+headerLen]
-		unit.frame, unit.hasFrame = connectFrameFromHeaders(block)
+		unit.frame, unit.hasFrame, unit.procedure, unit.streamHeader, unit.requestSubject = connectFieldsFromHeaders(block)
 	}
 	return unit, end, wireComplete
 }
@@ -183,8 +217,9 @@ func payloadLayout(command string, fields [][]byte) (headerLen, totalLen int, ok
 	}
 }
 
-// connectFrameFromHeaders extracts Connect-Frame from a NATS/1.0 header block.
-func connectFrameFromHeaders(block []byte) (string, bool) {
+// connectFieldsFromHeaders extracts the Connect headers used by proxy
+// filtering and lifecycle tracking from a NATS/1.0 header block.
+func connectFieldsFromHeaders(block []byte) (frame string, hasFrame bool, procedure, stream, requestSubject string) {
 	lines := bytes.Split(block, []byte("\r\n"))
 	for i := 1; i < len(lines); i++ {
 		line := lines[i]
@@ -195,11 +230,19 @@ func connectFrameFromHeaders(block []byte) (string, bool) {
 		if !ok {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(string(key)), "Connect-Frame") {
-			return strings.TrimSpace(string(value)), true
+		switch strings.ToLower(strings.TrimSpace(string(key))) {
+		case "connect-frame":
+			frame = strings.TrimSpace(string(value))
+			hasFrame = true
+		case "connect-procedure":
+			procedure = strings.TrimSpace(string(value))
+		case "connect-stream":
+			stream = strings.TrimSpace(string(value))
+		case "connect-request-subject":
+			requestSubject = strings.TrimSpace(string(value))
 		}
 	}
-	return "", false
+	return frame, hasFrame, procedure, stream, requestSubject
 }
 
 func frameMatches(frames []string, want string) bool {
@@ -208,6 +251,18 @@ func frameMatches(frames []string, want string) bool {
 	}
 	for _, candidate := range frames {
 		if strings.EqualFold(candidate, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterMatches(values []string, want string) bool {
+	if len(values) == 0 {
+		return true
+	}
+	for _, candidate := range values {
+		if candidate == want {
 			return true
 		}
 	}

@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/chenjpu/chaoslab/internal/engine"
+	"github.com/chenjpu/chaoslab/internal/fault"
 	"github.com/chenjpu/chaoslab/internal/model"
 )
 
@@ -46,6 +47,7 @@ Run flags:
   --call-timeout   per-call hard timeout (default: profile)
   --settle         quiet time after the last fault before recovery probes (default: profile)
   --faults         comma-separated fault list, "none", or omit for profile default
+  --frame-faults   semicolon-separated frame-level rules (direction/action/frames/procedures/methods/streams/arm_at/delay/chunk/count)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -111,6 +113,7 @@ func runScenario(args []string) int {
 	callTimeout := fs.Duration("call-timeout", 0, "per-call hard timeout")
 	settle := fs.Duration("settle", 0, "quiet time after the last fault before recovery")
 	faultSpec := fs.String("faults", "", "comma-separated faults, or none")
+	frameFaultSpec := fs.String("frame-faults", "", "semicolon-separated frame fault rules")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -125,6 +128,11 @@ func runScenario(args []string) int {
 		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
 		return 2
 	}
+	frameFaults, err := fault.ParseFrameFaultSpecs(*frameFaultSpec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
+		return 2
+	}
 	cfg := model.Config{
 		Scenario:    *scenario,
 		Seed:        *seed,
@@ -134,6 +142,7 @@ func runScenario(args []string) int {
 		CallTimeout: *callTimeout,
 		Settle:      *settle,
 		FaultSet:    faultSet,
+		FrameFaults: frameFaults,
 		OutDir:      *outDir,
 	}
 

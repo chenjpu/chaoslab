@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/chenjpu/chaoslab/internal/fault"
 	"github.com/chenjpu/chaoslab/internal/model"
 	"github.com/chenjpu/chaoslab/internal/rng"
 )
@@ -166,6 +167,11 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	for _, kind := range cfg.FaultSet {
 		if !knownFault(kind) {
 			return cfg, fmt.Errorf("unknown fault %q", kind)
+		}
+	}
+	for _, spec := range cfg.FrameFaults {
+		if _, err := fault.ParseFrameFault(spec); err != nil {
+			return cfg, fmt.Errorf("invalid frame fault rule %q: %w", spec, err)
 		}
 	}
 	return cfg, nil
