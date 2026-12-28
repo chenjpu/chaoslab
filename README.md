@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`、`cluster-tls-leaf`、`cluster-gateway`、`cluster-gateway-faults`。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`、`cluster-tls-leaf`、`cluster-gateway`、`cluster-gateway-faults`、`cluster-link-faults`、`cluster-leaf-faults`。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -84,6 +84,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cluster-tls-leaf` | 10s | 1 | 5 | TLS hub 集群 + leafnode 桥接（需 4 个 `tls://` URL 与 `--cluster-ca`）：hub 客户端经 leafnode 调用 leaf 独有服务、leaf-only 客户端调用 hub 服务、`$SRV.PING` 经 TLS monitor 校验 |
 | `cluster-gateway` | 10s | 1 | 5 | 两个独立 NATS cluster 通过 gateway 互联（需至少 4 个 URL，前 2 个为 A 集群、后 2 个为 B 集群）：A 客户端经 gateway 调用 B 独有服务、B 客户端调用 A 服务、`$SRV.PING` 校验 |
 | `cluster-gateway-faults` | 10s | 1 | 5 | gateway 双集群节点故障（需 4 个 URL 与匹配容器）：B1/B2 分担 `/gw/GwEcho` queue group，kill B1 后由 B2 接管、重启后恢复分担与 micro discovery |
+| `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder 与 tbf 带宽限制，验证跨节点调用延迟与恢复 |
+| `cluster-leaf-faults` | 10s | 1 | 5 | TLS leafnode 故障（需 4 个 `tls://` URL、`--cluster-ca`、匹配容器）：kill leaf 后 leaf-only 调用不可用而 hub 正常，重启后恢复 hub→leaf 路由与 micro 发现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
