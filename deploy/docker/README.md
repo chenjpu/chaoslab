@@ -78,7 +78,18 @@ harness` keeps harness clients unauthenticated) to verify publish permissions
 and password rotation across SIGHUP reloads with the same `--cluster-configs`
 flags as `cluster-reload`.
 
+TLS cluster + leafnode profile (generates ignored dev certs in `certs/`):
+
+```sh
+pwsh -File deploy/docker/gen-certs.ps1
+docker compose -f deploy/docker/docker-compose.tls-leaf.yml up -d
+go run ./cmd/chaos run --scenario cluster-tls-leaf --seed 1 \
+  --cluster-urls tls://127.0.0.1:24222,tls://127.0.0.1:24223,tls://127.0.0.1:24224,tls://127.0.0.1:24225 \
+  --cluster-ca deploy/docker/certs/ca.crt
+docker compose -f deploy/docker/docker-compose.tls-leaf.yml down -v
+```
+
 Still not wired into a cluster fault backend: route-port-only filtering,
-per-link netem, TLS/leaf/gateway and long soak.
+per-link netem, gateway, and long soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.

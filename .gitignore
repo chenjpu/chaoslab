@@ -1,6 +1,7 @@
 # Local binaries and run artifacts.
 /bin/
 /artifacts/
+/deploy/docker/certs/
 *.test
 *.exe
 .DS_Store
