@@ -489,9 +489,17 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` + `nicolaka/netshoot:v0.13` 三节点）：`gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；实跑 `cluster-network-faults --seed 1`（3 URLs + 3 sidecars）：40 calls（38 ok + 2 预期传输错误），5 项 `cluster-check` 全部通过（分区期间 `successes=2 clean_failures=2 primary_delta=2 replica_delta=0`，恢复后 `primary_delta=7 replica_delta=11`；netem 期间 unary/stream 约 330/332ms，清理后约 2.4ms），2 个故障窗口（`route-partition` 约 4.5s、netem 约 1.35s），handlers 40/40，strict/lenient PASS、known-boundaries=0；`--seed 2` 40 calls PASS；`go run -race` 40 calls PASS。验证后已 `docker compose down -v` 清理。
 
+## ADR-CL-033 `cluster-faults` 增加 lame-duck（SIGUSR2）阶段（#25 续）
+
+**状态**：已采纳
+
+在 `cluster-faults` 的 replica kill、replica 优雅 stop、primary 优雅 stop 基础上增加第 4 个故障阶段（原 primary 阶段顺延为第 4）：对 replica 节点容器发送 `docker kill --signal=USR2`，NATS `nats-2.conf` 显式配置 `lame_duck_grace_period: 500ms` 与 `lame_duck_duration: 30s`（最小 30s）。场景断言容器日志出现 `Entering lame duck mode`、replica 退出后 primary 继续服务 replicated 与 non-replicated 调用、重启 replica 后重新加入 queue group；区间记录为 `nats-stop` 故障窗口（target `cluster:<replica container>`）。`cluster-faults` 共 5 个阶段/9 项 `cluster-check`/4 个故障窗口。
+
+**证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 3 节点）：`gofmt`、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`cluster-faults --seed 1` 122 calls（119 ok + 3 预期 `unavailable`），9 项检查全部通过，4 个故障窗口（replica kill/stop/lame-duck、primary stop），handlers 119/119，strict/lenient PASS、known-boundaries=0；`--seed 2` 122 calls PASS；`go run -race` 122 calls PASS（约 36–38s/次）。验证后已 `docker compose down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/start/failover 场景与 `cluster-network-faults` 节点网络分区/netem 场景；仅 route 端口选择性过滤、定向单链路 netem、ACL/auth、配置重载、lame-duck、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景与 `cluster-network-faults` 节点网络分区/netem 场景；仅 route 端口选择性过滤、定向单链路 netem、ACL/auth、配置重载、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
