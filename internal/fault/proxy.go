@@ -262,6 +262,15 @@ func (p *Proxy) HasMilestone(streamToken string, milestone Milestone) bool {
 	return ok
 }
 
+// ClearMilestones releases the retained per-stream lifecycle table after the
+// oracle has consumed it. Long runs create one entry per stream; keeping them
+// until process exit would be charged to the harness's final heap snapshot.
+func (p *Proxy) ClearMilestones() {
+	p.mu.Lock()
+	p.milestones = make(map[string]map[Milestone]time.Time)
+	p.mu.Unlock()
+}
+
 // takeFrameFault consumes one match from the first applicable rule.
 func (p *Proxy) takeFrameFault(unit wireUnit, direction Direction, state *connState) (FrameFault, bool) {
 	if !unit.hasFrame {

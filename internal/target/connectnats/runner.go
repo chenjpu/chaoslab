@@ -950,4 +950,8 @@ func (r *Runner) releaseRunState() {
 	r.metrics = nil
 	r.handlers = nil
 	r.topo = nil
+	if r.proxy != nil {
+		r.proxy.SetMilestoneHandler(nil)
+		r.proxy.ClearMilestones()
+	}
 }
