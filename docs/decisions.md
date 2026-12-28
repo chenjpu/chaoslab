@@ -553,6 +553,16 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**：`CHAOSLAB_REPRO=1 go test ./repro/resourceperception -v -count=1` 4/4 PASS（约 0.6s）；`-race` PASS；`go vet ./...`、`go test ./...` 通过。不修改被测库，不新增 finding。
 
+## ADR-CL-041 定向链路 netem/带宽与 TLS leafnode 故障场景（#15/#24 续）
+
+**状态**：已采纳
+
+- **`cluster-link-faults`**：通过 `chaoslab-net-2` sidecar 对 node-2 网络命名空间 `eth0` 施加定向链路故障：在 node-2 挂载独有 `/gw/GwEcho` 服务（side `server:link#node2`），node-1 pinned 客户端调用跨越 node-2 链路。基线平均约 0.9ms；`tc netem delay 60ms 10ms loss 2% reorder 10%` 下 8 次调用全部成功且平均约 116ms；删除 qdisc 后恢复约 1.3ms；`tc tbf rate 128kbit burst 32kb latency 200ms` 下 16 KiB 请求成功且平均约 1310ms。记录 `proxy-delay`/`proxy-bandwidth` 故障窗口；仍为整节点接口级定向故障，不是仅 route 端口过滤（继续作为边界）。
+- **`cluster-leaf-faults`**：复用 TLS 3 hub + leaf 拓扑（4 个 `tls://` URL、`--cluster-ca`、4 个容器名），在 leaf 挂载 `/gw/GwEcho`（side `server:leaf-fault#g1`）；hub pinned 客户端基线 8 次成功且 leaf delta=8；`docker kill` leaf 容器后 leaf-only 调用返回预期 `unavailable` 3 次、hub service0 调用仍成功；`docker start` 后 leaf 连接重连并恢复 8 次成功（leaf delta=8），`$SRV.PING` 正常；区间记录为 `nats-kill` 窗口。
+- 边界：跨主机 WAN、TLS gateway/mTLS 与证书轮换仍未实现；仅本地一次性容器。
+
+**证据**：Docker `nats:2.15.4` 实跑 `cluster-link-faults --seed 1` 18 calls PASS（seed2 18 calls PASS）；`cluster-leaf-faults --seed 1` 20 calls PASS（seed2 20 calls PASS）；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后清理容器。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
