@@ -18,6 +18,10 @@ package model
 
 import "time"
 
+// SchemaVersion is the artifact schema version written into summary.json and
+// every calls.jsonl row so consumers can detect incompatible changes.
+const SchemaVersion = "1.0"
+
 // Levels name the load profiles.
 const (
 	LevelSmoke = "smoke"
@@ -102,6 +106,7 @@ type Config struct {
 // client observed rather than what the harness expected: the oracle compares
 // the expectation fields against the observed fields later.
 type CallRecord struct {
+	SchemaVersion         string    `json:"schema_version,omitempty"`
 	ID                    string    `json:"id"`
 	Seed                  uint64    `json:"seed"`
 	Phase                 string    `json:"phase"`
@@ -358,6 +363,7 @@ type OracleReport struct {
 
 // Summary is the machine-readable report written next to the raw artifacts.
 type Summary struct {
+	SchemaVersion      string           `json:"schema_version"`
 	Scenario           string           `json:"scenario"`
 	Level              string           `json:"level"`
 	Seed               uint64           `json:"seed"`
