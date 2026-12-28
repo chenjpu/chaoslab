@@ -1,0 +1,25 @@
+services:
+  nats-1:
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 64
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
+  nats-2:
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 64
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
+  nats-3:
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 64
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 1024
