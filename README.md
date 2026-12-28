@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -67,6 +67,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `callback-panic` | 10s | 2 | 5 | 定向用户 hook panic 矩阵：handler/codec/compressor/Metrics/logger/interceptor 的客户端与服务端 panic、清理与指标配对 |
 | `protocol-adversarial` | 10s | 2 | 8 | 定向协议对抗：重复 ready、ready 前 headers/msg、迟到 headers/元数据、序号缺口/重复/乱序/倒退、非法 credit、坏 end/trailer（CRLF/NUL）、缺/重 header、非法 codec/procedure/inbox、无 header 能力、503 no-responders、NATS status 混淆、`ErrMaxPayload` 控制帧降级 |
 | `resource-limits` | 10s | 2 | 5 | 定向资源与选项矩阵：并发槽/一元 deadline 准入、读写/发送/头/流字节预算、窗口/stream budget/send stall/idle/keepalive/max call duration、codec/压缩/元数据/帧头预算，共 34 个 variant，逐调用断言预期错误码与资源归零 |
+| `replica-failover` | 10s | 1 | 5 | 定向多 mount / queue group / replica failover / micro 一致性：双 mount 分布、主 mount `Shutdown` 后 replica 接管、remount 新 generation 路由与 `$SRV.PING/INFO/STATS` 对账（固定 3 轮） |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -129,6 +130,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - 流控与计时：`WithWindow(1)` 阻塞第二次 `Send` 直到 credit、`WithWindow(0)+WithStreamMaxBytes(1 MiB)` 32 条突发、`WithWindow(0)+WithStreamMaxBytes(8)` 恰好 8 字节通过、open 内嵌 100 字节首消息超过 stream budget 8 在 handler 前拒绝、客户端/服务端 `WithSendStallTimeout`、`WithStreamIdleTimeout` 回收仅 ping 流且 handler ctx 为 `context.Canceled`、对称 keepalive 保持空闲流、一侧禁用 keepalive 使能侧 `unavailable`、`WithMaxCallDuration` 对忽略 ctx 的 handler 到期后仍占槽直到返回且迟到 `Send` 失败。
 - codec/压缩/元数据/帧预算：JSON/proto 双 codec 往返、双向 gzip 压缩、未知请求/响应编码、坏 gzip 请求正文、多值/大小写/非法 base64 `-Bin` 元数据透传、原始重复大小写 header 拒绝、2048 字节响应 metadata 与三个 100 字节 headers 帧累积超 300 字节预算、500 字节 trailer 不受头预算限制、identity 编码 `msg` 携带 `Connect-Compressed: 1` 拒绝。
 每个 variant 使用 `ExpectedCode`/`ExpectedErrorContains` 校验预期错误码与关键文案；成功 variant 继续匹配 digest、消息计数与响应 header/trailer；不归零时覆盖为 `internal` 并写入 `events.jsonl` 的 `load/limits-check`。构造期选项非法值校验仍由 `repro/optionmatrix` 探针覆盖（归 `hardening`），不在该场景内作为 bug 统计。该场景拒绝非空 `--faults` 与 `--frame-faults`。
+
+`replica-failover` 是定向场景：固定执行 3 轮，在真实 NATS 单进程与共享客户端上验证多 mount 与 micro discovery 一致性。每轮先确认主 mount 与 replica mount 同时在线时 replicated service 的 32 次 `Ping` 由双方 queue group 成员共同分担；随后对主 mount 调用 `Service.Shutdown`，验证旧 generation 的 `$SRV.PING.<name>` 不再应答、replicated service 的 8 次调用全部由 replica 接管成功、非 replicated service 的 3 次调用返回预期 `unavailable`；再重新 `Mount` 主服务子树（含 micro），验证 generation 递增后 `$SRV.PING.<name>` 返回新的实例 ID 且 name/version 稳定、`$SRV.STATS.<name>` 新 generation 从 0 开始、2 次真实调用后 `Ping` endpoint `NumRequests==2`、新 generation 重新加入 queue group 分担 24 次 replicated 调用。结束时 8 个并发 `$SRV.PING` 必须返回同一当前 generation ID，未知 discovery 名称必须返回错误；最终 micro checks 与 oracle 继续校验全部服务 PING/INFO/STATS 并对账最终 generation 的 metrics side。内部断言以 `load/replica-check` 事件与合成 `MicroCheck` 失败呈现（`micro-check` 在 strict/lenient 同时失败）。该场景不注入代理/连接故障，跨机重连与 endpoint failover 留给 #22；拒绝非空 `--faults`/`--frame-faults`，详见 [ADR-CL-025](docs/decisions.md)。
 
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 

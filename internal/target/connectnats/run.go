@@ -187,6 +187,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == resourceLimitsScenario {
 		return r.executeResourceLimits(ctx)
 	}
+	if r.cfg.Scenario == replicaFailoverScenario {
+		return r.executeReplicaFailover(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)
