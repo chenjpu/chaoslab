@@ -212,10 +212,23 @@ func (r *Runner) activeFaultKinds() []string {
 
 func (r *Runner) recordFault(win model.FaultWindow) {
 	r.faultsMu.Lock()
+	for _, existing := range r.faults {
+		if win.StartedAt.Before(existing.EndedAt) && existing.StartedAt.Before(win.EndedAt) {
+			win.OverlapWith = append(win.OverlapWith, existing.ID)
+		}
+	}
+	sort.Strings(win.OverlapWith)
 	r.faults = append(r.faults, win)
 	r.faultsMu.Unlock()
 	if err := r.store.AppendFault(win); err != nil {
 		r.warn("artifact: append fault: " + err.Error())
+	}
+	if len(win.OverlapWith) > 0 {
+		r.event("load", "fault-overlap", "fault window completed with overlap", map[string]any{
+			"id":           win.ID,
+			"kind":         win.Kind,
+			"overlap_with": win.OverlapWith,
+		})
 	}
 }
 

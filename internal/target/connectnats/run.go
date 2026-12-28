@@ -196,6 +196,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == burstScenario {
 		return r.executeBurst(ctx)
 	}
+	if r.cfg.Scenario == compoundFaultsScenario {
+		return r.executeCompoundFaults(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)
@@ -492,12 +495,21 @@ func (r *Runner) runFault(ctx context.Context, kind string, active time.Duration
 		StartedAt:     started,
 		StartedUnixMS: started.UnixMilli(),
 	}
+	activeKinds := r.activeFaultKinds()
 	r.beginFault(kind)
 	r.event("load", "fault-begin", kind, map[string]any{
-		"id":      win.ID,
-		"target":  win.Target,
-		"planned": active.String(),
+		"id":            win.ID,
+		"target":        win.Target,
+		"planned":       active.String(),
+		"active_faults": activeKinds,
 	})
+	if len(activeKinds) > 0 {
+		r.event("load", "fault-overlap", "fault starts while another is active", map[string]any{
+			"id":            win.ID,
+			"kind":          kind,
+			"active_faults": activeKinds,
+		})
+	}
 	probeStop := make(chan struct{})
 	r.probeWG.Add(1)
 	go func() {

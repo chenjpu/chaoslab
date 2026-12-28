@@ -96,6 +96,7 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{name: "replica-failover", workers: 1, services: 5, duration: 10 * time.Second},
 		{name: "reconnect-patterns", workers: 1, services: 5, duration: 10 * time.Second},
 		{name: "burst", workers: 2, services: 5, duration: 10 * time.Second},
+		{name: "compound-faults", workers: 2, services: 5, duration: 10 * time.Second},
 	} {
 		cfg, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1})
 		if err != nil {
@@ -145,6 +146,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"reconnect-patterns extra frame faults", model.Config{Scenario: "reconnect-patterns", FrameFaults: []string{"action=drop"}}},
 		{"burst extra faults", model.Config{Scenario: "burst", FaultSet: []string{"proxy-delay"}}},
 		{"burst extra frame faults", model.Config{Scenario: "burst", FrameFaults: []string{"action=drop"}}},
+		{"compound-faults extra faults", model.Config{Scenario: "compound-faults", FaultSet: []string{"proxy-delay"}}},
+		{"compound-faults extra frame faults", model.Config{Scenario: "compound-faults", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

@@ -48,6 +48,8 @@ const (
 	// LevelReconnectPatterns is the targeted long-outage, endpoint-failover,
 	// reconnect-storm, and transport-churn profile.
 	LevelReconnectPatterns = "reconnect-patterns"
+	// LevelCompoundFaults is the targeted overlapping/compound fault profile.
+	LevelCompoundFaults = "compound-faults"
 )
 
 // Call outcomes recorded in the ledger.
@@ -158,7 +160,10 @@ type FaultWindow struct {
 	StartedUnixMS int64     `json:"started_unix_ms"`
 	EndedUnixMS   int64     `json:"ended_unix_ms"`
 	DurationMS    float64   `json:"duration_ms"`
-	Error         string    `json:"error,omitempty"`
+	// OverlapWith lists already completed fault windows whose time interval
+	// intersects this window, so compound runs can expose their overlap graph.
+	OverlapWith []string `json:"overlap_with,omitempty"`
+	Error       string   `json:"error,omitempty"`
 }
 
 // Event is one entry in the run timeline.
