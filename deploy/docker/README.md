@@ -5,6 +5,19 @@ on loopback ports `14222`, `14223`, and `14224` (node-1 monitoring on `18222`).
 It is intended for local cluster-topology, routing, queue-group and micro
 discovery tests without touching a shared development cluster.
 
+All compose files accept `NATS_IMAGE` (default `nats:2.15.4`) so the same
+scenarios can run against another locally available NATS server version. For
+example, with PowerShell:
+
+```powershell
+$env:NATS_IMAGE = "nats:2.11.17-alpine"
+docker compose -f deploy/docker/docker-compose.yml up -d
+go run ./cmd/chaos run --scenario cluster-smoke --seed 1 `
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224
+docker compose -f deploy/docker/docker-compose.yml down -v
+Remove-Item Env:NATS_IMAGE
+```
+
 Start and stop:
 
 ```sh
