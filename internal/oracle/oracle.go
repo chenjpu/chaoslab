@@ -110,7 +110,7 @@ func EvaluateObserved(in Input) model.OracleReport {
 	})
 
 	for _, call := range in.Calls {
-		evaluateCall(call, in.Faults, addStrict, addLenient, addBoth)
+		evaluateCall(call, in.Faults, classifier, addStrict, addLenient, addBoth)
 	}
 	evaluateCancelChecks(in, addBoth)
 	evaluateHandlers(in, classifier, addBoth)
@@ -122,7 +122,9 @@ func EvaluateObserved(in Input) model.OracleReport {
 // boundaryClassifier separates known connection-loss residue from real stream
 // and handler leaks. A record is classified only when a server-side stream or
 // handler belongs to a call that ended with a connection-loss error code while
-// a connection-loss fault window overlapped the call; explicit stops, protocol
+// a connection-loss fault window overlapped the call, or when connection loss
+// produced a specific frame-loss verdict (later frame before ready, or a clean
+// end without the client-stream response msg); explicit stops, other protocol
 // failures, and calls without an overlapping connection-loss fault stay real
 // violations.
 type boundaryClassifier struct {
@@ -159,6 +161,10 @@ func (c *boundaryClassifier) clientConnectionLoss(call model.CallRecord) ([]stri
 	default:
 		return nil, false
 	}
+	return c.connectionLossFaults(call)
+}
+
+func (c *boundaryClassifier) connectionLossFaults(call model.CallRecord) ([]string, bool) {
 	windows := overlappingFaults(call, c.faults, lenientPostFaultGrace)
 	seen := make(map[string]bool)
 	var kinds []string
@@ -174,6 +180,57 @@ func (c *boundaryClassifier) clientConnectionLoss(call model.CallRecord) ([]stri
 	}
 	sort.Strings(kinds)
 	return kinds, true
+}
+
+// classifyFrameLoss recognizes two client-visible frame outcomes of core NATS
+// at-most-once delivery across a connection loss:
+//   - "frame msg/headers before ready": ready was lost while nats.go buffered
+//     a later frame and flushed it after reconnect (protocol.md §12.1).
+//   - "unary stream has zero messages": a client-streaming call's single
+//     response msg was lost while its clean end frame arrived (protocol.md
+//     §10.3).
+//
+// Both are connection-loss boundaries, not server ordering or handler defects,
+// and are classified only when a connection-loss fault window overlapped the
+// call.
+func (c *boundaryClassifier) classifyFrameLoss(call model.CallRecord) bool {
+	if c == nil || call.Outcome != model.OutcomeError {
+		return false
+	}
+	kind := ""
+	reason := ""
+	switch {
+	case call.ErrorCode == "internal" &&
+		(call.ErrorMessage == "frame msg before ready" || call.ErrorMessage == "frame headers before ready"):
+		kind = "connection-loss-handshake-frame"
+		reason = "connection loss lost the ready frame while nats.go buffered a later response frame and flushed it after reconnect"
+	case call.ErrorCode == "unimplemented" &&
+		call.ErrorMessage == "unary stream has zero messages" &&
+		call.Shape == model.ShapeClient:
+		kind = "connection-loss-response-frame"
+		reason = "connection loss lost the single client-stream response msg while the clean end frame arrived; protocol.md §10.3 defines zero response messages as Unimplemented"
+	default:
+		return false
+	}
+	faults, ok := c.connectionLossFaults(call)
+	if !ok {
+		return false
+	}
+	key := kind + "|" + call.ID
+	if !c.seen[key] {
+		c.seen[key] = true
+		c.add(model.BoundaryRecord{
+			Kind:       kind,
+			Side:       "client",
+			Procedure:  call.Procedure,
+			StreamID:   call.StreamID,
+			CallID:     call.ID,
+			ClientCode: call.ErrorCode,
+			Faults:     faults,
+			Reason:     reason,
+		})
+	}
+	return true
 }
 
 func (c *boundaryClassifier) classifyStream(live model.LiveStream) bool {
@@ -335,6 +392,7 @@ func EvaluateResources(baseline, final model.ResourceSnapshot) model.OracleRepor
 func evaluateCall(
 	call model.CallRecord,
 	faults []model.FaultWindow,
+	classifier *boundaryClassifier,
 	addStrict, addLenient, addBoth func(model.Violation),
 ) {
 	base := model.Violation{CallID: call.ID, Procedure: call.Procedure}
@@ -490,6 +548,10 @@ func evaluateCall(
 			v.Fields = map[string]any{"error_code": call.ErrorCode, "faults": faultKinds(lenientOverlap)}
 			addLenient(v)
 		}
+		return
+	}
+
+	if classifier.classifyFrameLoss(call) {
 		return
 	}
 
