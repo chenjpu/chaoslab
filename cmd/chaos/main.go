@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -119,6 +119,7 @@ func list() {
 	fmt.Println("  cluster-gateway-faults gateway cluster node kill/restart failover; requires four --cluster-urls and matching --cluster-containers")
 	fmt.Println("  cluster-link-faults per-link netem delay/loss/reorder and bandwidth cap via network sidecars; requires --cluster-urls and --cluster-net-containers")
 	fmt.Println("  cluster-leaf-faults TLS leafnode node kill/restart failover; requires four tls --cluster-urls, --cluster-ca, and matching --cluster-containers")
+	fmt.Println("  soak    periodic mixed load with rotating client/proxy/service fault cycles and resource-drift samples; default 30s, 4 workers, 5 services")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")

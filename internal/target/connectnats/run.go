@@ -229,6 +229,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == clusterLeafFaultsScenario {
 		return r.executeClusterLeafFaults(ctx)
 	}
+	if r.cfg.Scenario == soakScenario {
+		return r.executeSoak(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

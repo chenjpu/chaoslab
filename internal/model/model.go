@@ -77,6 +77,8 @@ const (
 	LevelClusterLinkFaults = "cluster-link-faults"
 	// LevelClusterLeafFaults is the external Docker TLS leafnode fault profile.
 	LevelClusterLeafFaults = "cluster-leaf-faults"
+	// LevelSoak is the periodic mixed-load, fault-cycle, and resource-drift profile.
+	LevelSoak = "soak"
 )
 
 // Call outcomes recorded in the ledger.
