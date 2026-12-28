@@ -149,6 +149,24 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		networkCfg.CallTimeout != 8*time.Second || networkCfg.Settle != time.Second || len(networkCfg.FaultSet) != 0 {
 		t.Fatalf("unexpected cluster-network-faults defaults: %+v", networkCfg)
 	}
+	tlsGatewayCfg, err := ResolveConfig(model.Config{
+		Scenario: "cluster-tls-gateway",
+		Seed:     1,
+		ClusterURLs: []string{
+			"tls://127.0.0.1:44222", "tls://127.0.0.1:44223",
+			"tls://127.0.0.1:44224", "tls://127.0.0.1:44225",
+		},
+		ClusterCA:   "deploy/docker/certs/ca.crt",
+		ClusterCert: "deploy/docker/certs/client.crt",
+		ClusterKey:  "deploy/docker/certs/client.key",
+	})
+	if err != nil {
+		t.Fatalf("cluster-tls-gateway defaults: %v", err)
+	}
+	if tlsGatewayCfg.Duration != 10*time.Second || tlsGatewayCfg.Workers != 1 || tlsGatewayCfg.Services != 5 ||
+		tlsGatewayCfg.CallTimeout != 8*time.Second || tlsGatewayCfg.Settle != time.Second || len(tlsGatewayCfg.FaultSet) != 0 {
+		t.Fatalf("unexpected cluster-tls-gateway defaults: %+v", tlsGatewayCfg)
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -205,6 +223,12 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"cluster-network-faults length mismatch", model.Config{Scenario: "cluster-network-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterNetContainers: []string{"n1"}}},
 		{"cluster-network-faults containers arg", model.Config{Scenario: "cluster-network-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterNetContainers: []string{"n1", "n2"}, ClusterContainers: []string{"c1", "c2"}}},
 		{"cluster-smoke net containers", model.Config{Scenario: "cluster-smoke", ClusterURLs: []string{"nats://127.0.0.1:4222"}, ClusterNetContainers: []string{"n1"}}},
+		{"cluster-tls-gateway missing ca", model.Config{Scenario: "cluster-tls-gateway", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3", "tls://127.0.0.1:4"}, ClusterCert: "c", ClusterKey: "k"}},
+		{"cluster-tls-gateway missing client cert", model.Config{Scenario: "cluster-tls-gateway", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3", "tls://127.0.0.1:4"}, ClusterCA: "ca", ClusterKey: "k"}},
+		{"cluster-tls-gateway missing client key", model.Config{Scenario: "cluster-tls-gateway", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3", "tls://127.0.0.1:4"}, ClusterCA: "ca", ClusterCert: "c"}},
+		{"cluster-tls-gateway too few urls", model.Config{Scenario: "cluster-tls-gateway", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3"}, ClusterCA: "ca", ClusterCert: "c", ClusterKey: "k"}},
+		{"cluster-tls-gateway extra faults", model.Config{Scenario: "cluster-tls-gateway", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3", "tls://127.0.0.1:4"}, ClusterCA: "ca", ClusterCert: "c", ClusterKey: "k", FaultSet: []string{"proxy-delay"}}},
+		{"cluster-tls-leaf client cert arg", model.Config{Scenario: "cluster-tls-leaf", ClusterURLs: []string{"tls://127.0.0.1:1", "tls://127.0.0.1:2", "tls://127.0.0.1:3", "tls://127.0.0.1:4"}, ClusterCA: "ca", ClusterCert: "c", ClusterKey: "k"}},
 		{"local scenario cluster urls", model.Config{Scenario: "burst", ClusterURLs: []string{"nats://127.0.0.1:4222"}}},
 		{"local scenario cluster containers", model.Config{Scenario: "burst", ClusterContainers: []string{"c1"}}},
 		{"local scenario cluster net containers", model.Config{Scenario: "burst", ClusterNetContainers: []string{"n1"}}},

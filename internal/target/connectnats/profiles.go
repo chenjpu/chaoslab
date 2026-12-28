@@ -48,6 +48,7 @@ const (
 	clusterReloadScenario        = "cluster-reload"
 	clusterAuthScenario          = "cluster-auth"
 	clusterTLSLeafScenario       = "cluster-tls-leaf"
+	clusterTLSGatewayScenario    = "cluster-tls-gateway"
 	clusterGatewayScenario       = "cluster-gateway"
 	clusterGatewayFaultsScenario = "cluster-gateway-faults"
 	clusterLinkFaultsScenario    = "cluster-link-faults"
@@ -230,6 +231,13 @@ var profiles = map[string]workloadProfile{
 		streamMin:        1,
 		streamMax:        4,
 	},
+	model.LevelClusterTLSGateway: {
+		name:             model.LevelClusterTLSGateway,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        4,
+	},
 	model.LevelClusterGateway: {
 		name:             model.LevelClusterGateway,
 		smallUnaryMax:    1024,
@@ -318,6 +326,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelClusterAuth
 	case clusterTLSLeafScenario:
 		cfg.Level = model.LevelClusterTLSLeaf
+	case clusterTLSGatewayScenario:
+		cfg.Level = model.LevelClusterTLSGateway
 	case clusterGatewayScenario:
 		cfg.Level = model.LevelClusterGateway
 	case clusterGatewayFaultsScenario:
@@ -329,9 +339,9 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	case soakScenario:
 		cfg.Level = model.LevelSoak
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, replica-failover, reconnect-patterns, burst, compound-faults, cluster-smoke, cluster-faults, cluster-network-faults, cluster-reload, cluster-auth, cluster-tls-leaf, cluster-gateway, cluster-gateway-faults, cluster-link-faults, cluster-leaf-faults, or soak)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, replica-failover, reconnect-patterns, burst, compound-faults, cluster-smoke, cluster-faults, cluster-network-faults, cluster-reload, cluster-auth, cluster-tls-leaf, cluster-gateway, cluster-tls-gateway, cluster-gateway-faults, cluster-link-faults, cluster-leaf-faults, or soak)", cfg.Scenario)
 	}
-	isCluster := cfg.Scenario == clusterSmokeScenario || cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterNetworkFaultsScenario || cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario || cfg.Scenario == clusterTLSLeafScenario || cfg.Scenario == clusterGatewayScenario || cfg.Scenario == clusterGatewayFaultsScenario || cfg.Scenario == clusterLinkFaultsScenario || cfg.Scenario == clusterLeafFaultsScenario
+	isCluster := cfg.Scenario == clusterSmokeScenario || cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterNetworkFaultsScenario || cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario || cfg.Scenario == clusterTLSLeafScenario || cfg.Scenario == clusterTLSGatewayScenario || cfg.Scenario == clusterGatewayScenario || cfg.Scenario == clusterGatewayFaultsScenario || cfg.Scenario == clusterLinkFaultsScenario || cfg.Scenario == clusterLeafFaultsScenario
 	if isCluster && len(cfg.ClusterURLs) == 0 {
 		return cfg, fmt.Errorf("scenario %q requires --cluster-urls", cfg.Scenario)
 	}
@@ -355,17 +365,25 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	if !usesConfigs && len(cfg.ClusterConfigs) > 0 {
 		return cfg, fmt.Errorf("--cluster-configs is only supported by cluster-reload and cluster-auth")
 	}
-	if cfg.Scenario == clusterTLSLeafScenario || cfg.Scenario == clusterLeafFaultsScenario {
+	usesTLS := cfg.Scenario == clusterTLSLeafScenario || cfg.Scenario == clusterLeafFaultsScenario || cfg.Scenario == clusterTLSGatewayScenario
+	if usesTLS {
 		if len(cfg.ClusterURLs) < 4 {
-			return cfg, fmt.Errorf("scenario %q requires at least four --cluster-urls entries (3 cluster nodes + leaf)", cfg.Scenario)
+			return cfg, fmt.Errorf("scenario %q requires at least four --cluster-urls entries", cfg.Scenario)
 		}
 		if cfg.ClusterCA == "" {
 			return cfg, fmt.Errorf("scenario %q requires --cluster-ca", cfg.Scenario)
 		}
 	} else if cfg.ClusterCA != "" {
-		return cfg, fmt.Errorf("--cluster-ca is only supported by cluster-tls-leaf and cluster-leaf-faults")
+		return cfg, fmt.Errorf("--cluster-ca is only supported by TLS cluster scenarios")
 	}
-	if (cfg.Scenario == clusterGatewayScenario || cfg.Scenario == clusterGatewayFaultsScenario) && len(cfg.ClusterURLs) < 4 {
+	if cfg.Scenario == clusterTLSGatewayScenario {
+		if cfg.ClusterCert == "" || cfg.ClusterKey == "" {
+			return cfg, fmt.Errorf("scenario %q requires both --cluster-cert and --cluster-key", cfg.Scenario)
+		}
+	} else if cfg.ClusterCert != "" || cfg.ClusterKey != "" {
+		return cfg, fmt.Errorf("--cluster-cert and --cluster-key are only supported by cluster-tls-gateway")
+	}
+	if (cfg.Scenario == clusterGatewayScenario || cfg.Scenario == clusterGatewayFaultsScenario || cfg.Scenario == clusterTLSGatewayScenario) && len(cfg.ClusterURLs) < 4 {
 		return cfg, fmt.Errorf("scenario %q requires at least four --cluster-urls entries (2 per cluster)", cfg.Scenario)
 	}
 	usesNet := cfg.Scenario == clusterNetworkFaultsScenario || cfg.Scenario == clusterLinkFaultsScenario
@@ -390,7 +408,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterTLSGateway, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults:
 			cfg.Duration = 10 * time.Second
 		case model.LevelSoak:
 			cfg.Duration = 30 * time.Second
@@ -447,6 +465,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = clusterSmokeWorkers
 		case model.LevelClusterTLSLeaf:
 			cfg.Workers = clusterSmokeWorkers
+		case model.LevelClusterTLSGateway:
+			cfg.Workers = clusterSmokeWorkers
 		case model.LevelClusterGateway:
 			cfg.Workers = clusterSmokeWorkers
 		case model.LevelClusterGatewayFaults:
@@ -488,6 +508,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Services = clusterSmokeServices
 		case model.LevelClusterTLSLeaf:
 			cfg.Services = clusterSmokeServices
+		case model.LevelClusterTLSGateway:
+			cfg.Services = clusterSmokeServices
 		case model.LevelClusterGateway:
 			cfg.Services = clusterSmokeServices
 		case model.LevelClusterGatewayFaults:
@@ -514,7 +536,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults, model.LevelSoak:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterTLSGateway, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults, model.LevelSoak:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -533,7 +555,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 3 * time.Second
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults, model.LevelSoak:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterTLSGateway, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults, model.LevelSoak:
 			cfg.Settle = 1 * time.Second
 		}
 	}
@@ -557,7 +579,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth, model.LevelClusterTLSLeaf, model.LevelClusterTLSGateway, model.LevelClusterGateway, model.LevelClusterGatewayFaults, model.LevelClusterLinkFaults, model.LevelClusterLeafFaults:
 			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
@@ -566,7 +588,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	switch cfg.Scenario {
 	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario,
 		restartOpeningScenario, cancelLossScenario, callbackPanicScenario, protocolAdversarialScenario,
-		resourceLimitsScenario, replicaFailoverScenario, reconnectPatternsScenario, burstScenario, compoundFaultsScenario, clusterSmokeScenario, clusterFaultsScenario, clusterNetworkFaultsScenario, clusterReloadScenario, clusterAuthScenario, clusterTLSLeafScenario, clusterGatewayScenario, clusterGatewayFaultsScenario, clusterLinkFaultsScenario, clusterLeafFaultsScenario, soakScenario:
+		resourceLimitsScenario, replicaFailoverScenario, reconnectPatternsScenario, burstScenario, compoundFaultsScenario, clusterSmokeScenario, clusterFaultsScenario, clusterNetworkFaultsScenario, clusterReloadScenario, clusterAuthScenario, clusterTLSLeafScenario, clusterTLSGatewayScenario, clusterGatewayScenario, clusterGatewayFaultsScenario, clusterLinkFaultsScenario, clusterLeafFaultsScenario, soakScenario:
 		if len(cfg.FaultSet) > 0 {
 			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
 		}

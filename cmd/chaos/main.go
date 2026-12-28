@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-tls-gateway | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -54,7 +54,9 @@ Run flags:
   --cluster-containers  comma-separated disposable Docker container names matching --cluster-urls for cluster-faults
   --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults
   --cluster-configs  comma-separated host nats.conf paths matching --cluster-urls for cluster-reload/cluster-auth
-  --cluster-ca  host CA bundle path for TLS cluster URLs (cluster-tls-leaf)
+  --cluster-ca  host CA bundle path for TLS cluster URLs (cluster-tls-leaf, cluster-leaf-faults, cluster-tls-gateway)
+  --cluster-cert  host client certificate path for mTLS cluster URLs (cluster-tls-gateway)
+  --cluster-key   host client private key path for mTLS cluster URLs (cluster-tls-gateway)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -115,6 +117,7 @@ func list() {
 	fmt.Println("  cluster-reload Docker cluster SIGHUP config reload (max_payload) validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-auth Docker cluster ACL/auth permissions and password reload validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-tls-leaf TLS Docker cluster + leafnode bridge validation; requires four --cluster-urls (3 hub + leaf) and --cluster-ca")
+	fmt.Println("  cluster-tls-gateway mTLS two-cluster gateway validation (client cert required, cross-gateway calls, micro discovery); requires four tls --cluster-urls, --cluster-ca, --cluster-cert, and --cluster-key")
 	fmt.Println("  cluster-gateway two independent NATS clusters connected through gateways; requires at least four --cluster-urls (2 per cluster)")
 	fmt.Println("  cluster-gateway-faults gateway cluster node kill/restart failover; requires four --cluster-urls and matching --cluster-containers")
 	fmt.Println("  cluster-link-faults per-link netem delay/loss/reorder and bandwidth cap via network sidecars; requires --cluster-urls and --cluster-net-containers")
@@ -156,6 +159,8 @@ func runScenario(args []string) int {
 	clusterNetContainersSpec := fs.String("cluster-net-containers", "", "comma-separated network-namespace sidecar names for cluster-network-faults")
 	clusterConfigsSpec := fs.String("cluster-configs", "", "comma-separated host nats.conf paths for cluster-reload")
 	clusterCA := fs.String("cluster-ca", "", "host CA bundle path for TLS cluster URLs")
+	clusterCert := fs.String("cluster-cert", "", "host client certificate path for mTLS cluster URLs")
+	clusterKey := fs.String("cluster-key", "", "host client private key path for mTLS cluster URLs")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -212,6 +217,8 @@ func runScenario(args []string) int {
 		ClusterNetContainers:  clusterNetContainers,
 		ClusterConfigs:        clusterConfigs,
 		ClusterCA:             *clusterCA,
+		ClusterCert:           *clusterCert,
+		ClusterKey:            *clusterKey,
 		OutDir:                *outDir,
 	}
 

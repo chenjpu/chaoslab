@@ -533,6 +533,9 @@ func (r *Runner) connectNatsURLs(name string, urls []string) (*nats.Conn, error)
 	if r.cfg.ClusterCA != "" {
 		opts = append(opts, nats.RootCAs(r.cfg.ClusterCA))
 	}
+	if r.cfg.ClusterCert != "" || r.cfg.ClusterKey != "" {
+		opts = append(opts, nats.ClientCert(r.cfg.ClusterCert, r.cfg.ClusterKey))
+	}
 	conn, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s to %s: %w", name, url, err)

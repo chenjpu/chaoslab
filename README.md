@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`、`cluster-tls-leaf`、`cluster-gateway`、`cluster-gateway-faults`、`cluster-link-faults`、`cluster-leaf-faults`、`soak`。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`、`cluster-tls-leaf`、`cluster-gateway`、`cluster-tls-gateway`、`cluster-gateway-faults`、`cluster-link-faults`、`cluster-leaf-faults`、`soak`。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -47,11 +47,12 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--connection-drain-window`：本次运行含 `proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload` 连接丢失故障时使用的更宽排空窗口，默认 10s。
 - `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
 - `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`/`mutate`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）；`mutate` 还支持 `set_header`/`append_header`（`Name:Value`，多个用 `|` 分隔）、`remove_header`（`|` 分隔）与 `payload`（替换载荷）。
-- `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 `cluster-smoke`/`cluster-faults` 使用；设置后跳过本地 `nats-server` 与 loopback 代理。
+- `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 cluster 场景使用；设置后跳过本地 `nats-server` 与 loopback 代理。
 - `--cluster-containers`：与 `--cluster-urls` 顺序对应的一次性 Docker 容器名，仅 `cluster-faults` 使用。
 - `--cluster-net-containers`：与 `--cluster-urls` 顺序对应的网络命名空间 sidecar 名，仅 `cluster-network-faults` 使用。
 - `--cluster-configs`：与 `--cluster-urls` 顺序对应的宿主机 `nats.conf` 路径，仅 `cluster-reload`/`cluster-auth` 使用。
-- `--cluster-ca`：宿主机 CA 证书路径，`cluster-tls-leaf` 用于验证 `tls://` 集群 URL。
+- `--cluster-ca`：宿主机 CA 证书路径，`cluster-tls-leaf`/`cluster-leaf-faults`/`cluster-tls-gateway` 用于验证 `tls://` 集群 URL。
+- `--cluster-cert` / `--cluster-key`：mTLS 客户端证书与私钥路径，仅 `cluster-tls-gateway` 使用（必须与 `--cluster-ca` 同时提供）。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
@@ -83,6 +84,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cluster-auth` | 10s | 1 | 5 | 外部 Docker 集群 ACL/auth 重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：limited 用户初始/重载 publish 权限、密码轮换 secret1→secret2，恢复配置后数据面仍成功 |
 | `cluster-tls-leaf` | 10s | 1 | 5 | TLS hub 集群 + leafnode 桥接（需 4 个 `tls://` URL 与 `--cluster-ca`）：hub 客户端经 leafnode 调用 leaf 独有服务、leaf-only 客户端调用 hub 服务、`$SRV.PING` 经 TLS monitor 校验 |
 | `cluster-gateway` | 10s | 1 | 5 | 两个独立 NATS cluster 通过 gateway 互联（需至少 4 个 URL，前 2 个为 A 集群、后 2 个为 B 集群）：A 客户端经 gateway 调用 B 独有服务、B 客户端调用 A 服务、`$SRV.PING` 校验 |
+| `cluster-tls-gateway` | 10s | 1 | 5 | mTLS 双集群 gateway（需 4 个 `tls://` URL 与 `--cluster-ca`/`--cluster-cert`/`--cluster-key`）：无客户端证书连接必须被拒；持证客户端经 TLS gateway 双向调用、`$SRV.PING` 校验 |
 | `cluster-gateway-faults` | 10s | 1 | 5 | gateway 双集群节点故障（需 4 个 URL 与匹配容器）：B1/B2 分担 `/gw/GwEcho` queue group，kill B1 后由 B2 接管、重启后恢复分担与 micro discovery |
 | `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder 与 tbf 带宽限制，验证跨节点调用延迟与恢复 |
 | `cluster-leaf-faults` | 10s | 1 | 5 | TLS leafnode 故障（需 4 个 `tls://` URL、`--cluster-ca`、匹配容器）：kill leaf 后 leaf-only 调用不可用而 hub 正常，重启后恢复 hub→leaf 路由与 micro 发现 |

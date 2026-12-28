@@ -217,6 +217,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == clusterTLSLeafScenario {
 		return r.executeClusterTLSLeaf(ctx)
 	}
+	if r.cfg.Scenario == clusterTLSGatewayScenario {
+		return r.executeClusterTLSGateway(ctx)
+	}
 	if r.cfg.Scenario == clusterGatewayScenario {
 		return r.executeClusterGateway(ctx)
 	}

@@ -582,9 +582,21 @@ Linux/WSL 复跑 `heavy --duration 30s` 时暴露三类非被测库缺陷问题�
 
 **证据**（Linux/WSL Ubuntu，Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）：修复前 `heavy --duration 30s --seed 1` 出现 1 次 `micro-metrics-mismatch`（`svc04` STATS 1090 vs metrics 1091），重跑 PASS；修复后 `heavy --duration 30s` 非 race 多次 PASS（seed1 21083/20420/19378 calls、seed2 20346、seed3 24299、workers=300 27430/23138）；`-race` `heavy --duration 30s` 多次 PASS（seed1 4713、seed2 9972、seed3 6148 含 1 条 `connection-loss-handshake-frame` known-boundary、seed4 3310；`duration=10s` seed1 2522）。`-race` 并发双跑中 `heavy-race-par2` 实测触发 client `connection-repair` 且 max-payload 窗口正常结束后因未归类的握手帧 FAIL（随后补 `classifyFrameLoss`）；`heavy-race-par4` 实测触发 mount `connection-repair`（side `server:primary#g3`）并 PASS。修复前 Linux/WSL `soak --duration 60s --seed 1` 19348 calls PASS（8 采样点，handlers 19153/19153）；修复后 `-race` `soak --duration 30s --seed 1` 9019 calls PASS（此前一次因 client-stream 响应帧丢失报 `unimplemented`，补 `connection-loss-response-frame` 后重跑 PASS）。`go vet ./...`、`go test ./...`、`go test -race ./...` 在 Windows 与 Linux/WSL 均通过。未修改 `connectnats-go` 线协议、API 或默认值。
 
+## ADR-CL-044 `cluster-tls-gateway`：mTLS 双集群 gateway 场景（#24/#25 续）
+
+**状态**：已采纳
+
+新增 `cluster-tls-gateway` 场景与 `deploy/docker/docker-compose.tls-gateway.yml`（4 个 `nats:2.15.4` 节点 `chaoslab-tls-gw-a1/a2/b1/b2`，端口 44222–44225，A1 monitoring 48222）。`nats-{a1,a2,b1,b2}-tls.conf` 对客户端监听、cluster route 和 gateway 均启用 TLS：客户端监听 `verify: true` 要求客户端证书，cluster/gateway 使用 CA 校验对端证书；`gen-certs.ps1` 的 SAN 扩展为 `nats-1/2/3/leaf/a1/a2/b1/b2/localhost/127.0.0.1` 并生成 `client.crt`/`client.key`（`extendedKeyUsage=clientAuth`，均位于 gitignore 的 `certs/`）。
+
+- `model.Config` 新增 `ClusterCert`/`ClusterKey` 与 CLI `--cluster-cert`/`--cluster-key`；`connectNatsURLs` 在提供时追加 `nats.ClientCert`。仅 `cluster-tls-gateway` 接受证书参数且必须同时提供 `--cluster-ca`、`--cluster-cert`、`--cluster-key` 与至少 4 个 `tls://` URL。
+- 场景流程：先用仅配置 `RootCAs`、不带客户端证书的裸 `nats.Connect` 验证 mTLS 监听拒绝连接（本机实跑错误 `remote error: tls: certificate required`）；随后以 mTLS 连接在 B1 挂载 `/gw/GwEcho`（side `server:gateway#g1`），A1 pinned 客户端调用 8 次验证 `gw_delta=8`，B1 pinned 客户端调用 A 主服务 8 次验证 `primary_delta=8`，并通过 monitor 验证 `$SRV.PING` 与最终 micro STATS/metrics 对账。
+- 边界：证书轮换、跨主机 WAN、仅 route 端口过滤仍未实现；验证仅使用本地一次性容器与 dev 证书。
+
+**证据**（Windows 主机 Docker Engine 29.10.2 linux/amd64，`nats:2.15.4`）：`pwsh -File deploy/docker/gen-certs.ps1` 生成 CA/server/client 证书；`docker compose -f deploy/docker/docker-compose.tls-gateway.yml up -d` 四容器 Up 且 route/gateway 日志显示 TLS 出站连接注册；`cluster-tls-gateway --seed 1` 与 `--seed 2` 各 16 calls 全部 ok，四项 `cluster-check` 通过（`mtls-client-certificate-required`、`gateway-a-to-b-service` `gw_delta=8`、`gateway-b-to-a-service` `primary_delta=8`、`gateway-micro-discovery`），strict/lenient PASS、known-boundaries=0；`gofmt`（改动文件）、`go vet ./...`、`go test ./... -count=1`、`go test -race ./... -count=1` 通过；验证后 `docker compose ... down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；仍剩仅 route 端口选择性过滤、跨机 WAN、TLS gateway/mTLS/证书轮换与 30m/2h 长时 soak 尚未实现/验证。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换与 30m/2h 长时 soak 尚未实现/验证。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
