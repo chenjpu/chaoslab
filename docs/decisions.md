@@ -634,9 +634,20 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **内存解释**：周期 heap 样本 1.4 MB..2.09 GB、final 样本 1.077 GB（GC 后）包含 harness 内存中保留的 58 万条调用账本/字符串，并非 connectnats 泄漏；`releaseRunState` 释放账本与 proxy milestone 后，oracle 最终资源快照 heap=1,852,784 bytes vs baseline=709,448（增长 1.14 MB，远低于 64 MiB slack），goroutines 3→3、fds 12→12。`soak-recovery` 与 `soak-resource-drift` 检查均通过。
 - **边界**：2 小时及以上 soak 未执行；建议后续若需 2h+ 浸泡，可把调用账本改为流式落盘以降低 harness 峰值内存（当前 30m 峰值约 2.1 GB，属于 harness 已解释成本，不计 finding）。未修改 connectnats 线协议/API/默认值。
 
+## ADR-CL-049 ACL/TLS 权限与证书校验失败映射及凭据脱敏探针（#25 续）
+
+**状态**：已采纳
+
+- **`cluster-auth` 负向探针**：`deploy/docker/nats-1.conf` 新增 `nosub` 用户（仅 publish `connect.rpc.svc01.>`、subscribe `other.>`）。场景新增两项检查：
+  - `wrong-password-sanitized`：用错误密码连接 `limited`，必须失败，且错误文本与产物中不包含 `wrong-secret`/`secret1`/`secret2`（实跑 `events.jsonl`/`summary.json` grep 无命中，server 日志记录 authentication error）；
+  - `denied-response-pool-permission`：`nosub` 连接后 `connectnats.NewTransport` 必须返回 `permission_denied`（实跑 `permission_denied: NATS denied the response inbox pool: nats: permissions violation ...`），验证订阅权限拒绝映射到正确 connect 错误码且不泄漏密码原文。
+- **`cluster-tls-gateway` 负向探针**：在原有 `mtls-client-certificate-required` 之外新增 `mtls-untrusted-ca-rejected`：带客户端证书但不配置 `RootCAs` 的裸连接必须失败，实跑错误 `nats: tls error: tls: failed to verify certificate: x509: certificate signed by unknown authority`；持证 mTLS 双向调用与 micro 发现仍通过。
+- **证据**：Docker `nats:2.15.4`，`cluster-auth --seed 1/--seed 2` 各 6 项 `cluster-check` 全通过、strict/lenient PASS（4 项原有检查 + 2 项新增；1 call recovery）；`cluster-tls-gateway --seed 1/--seed 2` 各 16 calls、5 项 `cluster-check` 全通过、strict/lenient PASS、known-boundaries=0；`gofmt`、`go test ./...` 通过；验证后容器均 `down -v` 清理。未修改 connectnats 线协议/API/默认值。
+- **仍保留边界**：进程 CPU/内存/fd 资源限制矩阵、其他 NATS 版本（当前仅 2.15.4 与 2.11.17-alpine）、证书轮换、SIGTERM/SIGINT 平台专项与 2h+ soak 未完成。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换、其他 NATS 版本/进程资源限制矩阵与 2h+ 长时 soak 尚未全部实现/验证。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换、其他 NATS 版本/进程资源限制矩阵与 2h+ 长时 soak 尚未全部实现/验证。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

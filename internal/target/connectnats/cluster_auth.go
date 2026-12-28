@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"github.com/chenjpu/connectnats"
 	"github.com/nats-io/nats.go"
 
 	"github.com/chenjpu/chaoslab/internal/model"
@@ -120,6 +122,43 @@ func (r *Runner) runClusterAuthLoad(ctx context.Context) error {
 		"limited user can publish svc01 and is denied svc02",
 		allowed && !denied && strings.Contains(strings.ToLower(deniedDetail), "permission"),
 		fmt.Sprintf("allowed=%t(%s) denied=%t(%s)", allowed, allowedDetail, denied, deniedDetail))
+
+	// 1b. Credential and permission failures: wrong password must be
+	// rejected without echoing the password, and a user whose response-pool
+	// subscription is denied must fail NewTransport with permission_denied.
+	badConn, _, badErr := connectClusterAuth(url, "limited", "wrong-secret")
+	if badErr == nil {
+		badConn.Close()
+	}
+	errorText := ""
+	if badErr != nil {
+		errorText = badErr.Error()
+	}
+	badPasswordOK := badErr != nil &&
+		!strings.Contains(errorText, "wrong-secret") &&
+		!strings.Contains(errorText, "secret1") &&
+		!strings.Contains(errorText, "secret2")
+	r.clusterCheck(0, "connectnats", "wrong-password-sanitized",
+		"wrong password is rejected with an error that does not echo credentials",
+		badPasswordOK, fmt.Sprintf("rejected=%t", badErr != nil))
+
+	nosubConn, _, nosubErr := connectClusterAuth(url, "nosub", "secret1")
+	poolCode := ""
+	if nosubErr != nil {
+		poolCode = "connect:" + nosubErr.Error()
+	} else {
+		transport, transportErr := connectnats.NewTransport(nosubConn)
+		if transportErr == nil {
+			_ = transport.Close()
+		} else {
+			poolCode = connect.CodeOf(transportErr).String()
+		}
+		nosubConn.Close()
+	}
+	r.clusterCheck(0, "connectnats", "denied-response-pool-permission",
+		"a user without response-pool subscribe permission fails NewTransport with permission_denied",
+		nosubErr == nil && poolCode == connect.CodePermissionDenied.String(),
+		"code="+poolCode)
 
 	// 2. Reload publish permissions to svc02 only.
 	updated := strings.Replace(string(original), `publish: "connect.rpc.svc01.>"`, `publish: "connect.rpc.svc02.>"`, 1)

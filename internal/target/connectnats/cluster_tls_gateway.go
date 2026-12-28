@@ -17,6 +17,7 @@ package connectnats
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -60,6 +61,29 @@ func (r *Runner) runClusterTLSGatewayLoad(ctx context.Context) error {
 		r.clusterCheck(0, "mtls", "mtls-client-certificate-required",
 			"mTLS listener rejects a client without a client certificate", true, err.Error())
 	}
+
+	// A client that presents a certificate but does not trust the cluster CA
+	// must fail server certificate verification at the TLS handshake.
+	untrusted, untrustedErr := nats.Connect(urls[0],
+		nats.ClientCert(r.cfg.ClusterCert, r.cfg.ClusterKey),
+		nats.Timeout(2*time.Second),
+		nats.NoReconnect(),
+	)
+	untrustedDetail := ""
+	if untrustedErr == nil {
+		untrusted.Close()
+		untrustedDetail = "connection without trusted CA succeeded"
+	} else {
+		untrustedDetail = untrustedErr.Error()
+	}
+	untrustedLower := strings.ToLower(untrustedDetail)
+	untrustedOK := untrustedErr != nil &&
+		(strings.Contains(untrustedLower, "certificate") ||
+			strings.Contains(untrustedLower, "x509") ||
+			strings.Contains(untrustedLower, "authority"))
+	r.clusterCheck(0, "mtls", "mtls-untrusted-ca-rejected",
+		"TLS client without the cluster CA fails server certificate verification",
+		untrustedOK, untrustedDetail)
 
 	b1URL := urls[2]
 	b1Conn, err := r.connectNatsURLs("chaos-tls-gateway-mount-b1", []string{b1URL})
