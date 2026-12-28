@@ -190,7 +190,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - `goroutines.txt`、`heap.pprof`：结束时的 goroutine dump 与堆 profile。
 - `nats-server.log`、`nats.conf`：外部 NATS 服务端日志与 harness 生成的配置。
 
-`schema` 定义见 `internal/model/model.go`。
+`schema` 定义见 `internal/model/model.go`（当前 `SchemaVersion = "1.0"`）；`summary.json` 顶层与 `calls.jsonl` 每一行都带 `schema_version` 字段，用于兼容性识别。确定性重放自测（同 seed 拓扑/worker 计划/payload 字节一致、不同 seed 分叉）与 oracle fixture/资源阈值边界见 `internal/target/connectnats/replay_test.go`、`internal/oracle/fixtures_test.go` 与 `internal/artifact/store_test.go`。
 
 ## 已知 finding 与加固项
 
@@ -240,6 +240,6 @@ go test ./...
 go test -race ./...
 ```
 
-单元测试覆盖：`rng` 确定性、代理延迟/断链/恢复、oracle strict/lenient 差异、配置解析与拓扑确定性、micro 配置 map 隔离。端到端运行需要本地 `nats-server` 二进制，未放进 `go test ./...`。
+单元测试覆盖：`rng` 确定性与同 seed 重放自测、代理延迟/断链/恢复、oracle strict/lenient 差异与 fixture 矩阵（重叠故障允许码并集、hang/panic/协议违规、资源阈值 8/32/64 MiB/256 MiB 校准）、配置解析与拓扑确定性、micro 配置 map 隔离、artifact schema 版本落盘与 `Close` 幂等。端到端运行需要本地 `nats-server` 二进制，未放进 `go test ./...`。
 
 设计取舍与限制见 [`docs/decisions.md`](docs/decisions.md)。

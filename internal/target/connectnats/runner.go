@@ -881,6 +881,7 @@ func (r *Runner) buildSummary(
 ) model.Summary {
 	ended := time.Now().UTC()
 	summary := model.Summary{
+		SchemaVersion:      model.SchemaVersion,
 		Scenario:           r.cfg.Scenario,
 		Level:              r.cfg.Level,
 		Seed:               r.cfg.Seed,

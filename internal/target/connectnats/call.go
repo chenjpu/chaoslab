@@ -381,6 +381,7 @@ func (r *Runner) executeCall(plan callPlan) model.CallRecord {
 	started := time.Now().UTC()
 	method := r.methodForPlan(plan)
 	rec := model.CallRecord{
+		SchemaVersion:         model.SchemaVersion,
 		ID:                    plan.ID,
 		Seed:                  r.cfg.Seed,
 		Phase:                 plan.Phase,

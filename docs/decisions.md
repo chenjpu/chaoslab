@@ -420,6 +420,23 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `compound-faults` 默认值与拒绝 `--faults`/`--frame-faults`。
 - `--seed 1`：1998 calls（1402 ok + 596 错误，全部落在重叠窗口允许码内），12 个故障窗口（6 个 profile 实例，每个第二个窗口记录 `overlap_with` 第一个窗口），6 项 `compound-check` 全部通过，handlers 1708/1708，strict/lenient PASS、known-boundaries=0；`--seed 2`：1803 calls PASS；`go run -race --seed 1`：1809 calls PASS（无 data race）。
 
+## ADR-CL-029 自测加固：oracle fixture 矩阵、确定性重放、schema 版本与资源阈值校准（#27）
+
+**状态**：已采纳
+
+#27 要求随着新场景补齐 oracle 双口径 fixture、同 seed 确定性重放自测、`summary.json`/`calls.jsonl` schema 版本字段，以及 strict/lenient 资源阈值边界校准。实现分布在 `internal/model/model.go`、`internal/target/connectnats/{call.go,runner.go}`、`internal/oracle/fixtures_test.go`、`internal/target/connectnats/replay_test.go` 与 `internal/artifact/store_test.go`。
+
+内容：
+- **Schema 版本**：`model.SchemaVersion = "1.0"`；`Summary` 新增 `schema_version` 字段（`buildSummary` 写入），`CallRecord` 新增 `schema_version` 字段（每次 `executeCall` 写入）；`summary.json` 全部调用记账与 `calls.jsonl` 每行都带同一版本号，消费者可据此识别不兼容变更。`artifact/store_test.go` 验证 JSONL/JSON 落盘含 `schema_version` 且 `Close` 幂等；实跑 `burst --seed 1` 生成的 `summary.json` 与 30 行 `calls.jsonl` 均为 `1.0`。
+- **确定性重放自测**：`TestSeedDeterministicReplay` 固定同一 seed 下拓扑、`loadWorker` 前 32 个调用计划与 payload 字节完全一致，不同 seed 的 payload 字节与首个 worker 计划不同；运行时调度/真实时间仍不以逐字节确定承诺（见「确定性」节）。
+- **oracle fixture 矩阵**：`fixtures_test.go` 新增 `TestOverlappingFaultUnionFixture`（重叠 `proxy-flap`+`service-shutdown` 的 strict 允许码并集；`canceled` 在仅 `proxy-flap` 窗口下 strict 失败而 lenient 通过）、`TestOutcomeAndProtocolFixtures`（`hang`/`escaped-panic`/`protocol-violation` 双口径）、`TestResourceThresholdCalibration`（goroutine/fd 8/32、heap 64/256 MiB 的严格/宽松边界：等于阈值通过、+1 触发；strict-only 与双口径各有断言）。连同既有 `oracle_test.go` 的期望错误/取消/流配对/handler/cancel/连接丢失边界/资源 fixture 与 `resource-limits` fixture，覆盖新场景的错误码与资源归零语义。
+- **阈值校准**：以测试固定现有阈值语义——goroutine delta `>8` strict、`>32` lenient；fd delta `>8` strict、`>32` lenient；heap growth `>64 MiB` strict、`>256 MiB` lenient；等于阈值不报。未改变运行期阈值数值，只把边界纳入门禁，后续调整需同步本 fixture 与文档。
+- **不修改被测库**：仅 chaoslab 自身 schema/自测/文档，不改变 `connectnats-go` 或线协议。
+
+**证据**（Go 1.28rc1，Windows）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过。
+- 实跑 `burst --seed 1`（30 calls）：strict/lenient PASS；`summary.json` `schema_version="1.0"`，`calls.jsonl` 30/30 行 `schema_version="1.0"`。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。
