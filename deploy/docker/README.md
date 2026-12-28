@@ -18,6 +18,28 @@ docker compose -f deploy/docker/docker-compose.yml down -v
 Remove-Item Env:NATS_IMAGE
 ```
 
+Verified version matrix (ADR-CL-046/051):
+
+- `nats:2.15.4` (default): all cluster/TLS/gateway/rotation/fault scenarios.
+- `nats:2.11.17-alpine`: `cluster-smoke` (72 calls PASS) and `cluster-tls-leaf`
+  (16 calls PASS).
+- `nats:2.10.22`: `cluster-smoke` (72 PASS), `cluster-tls-leaf` (16 PASS),
+  `cluster-gateway` (16 PASS), `cluster-tls-gateway` (16 PASS), and
+  `cluster-cert-rotation` (12 PASS).
+
+A resource-constrained override (`docker-compose.resources.yml`) applies
+`mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to
+the three NATS nodes:
+
+```sh
+docker compose -f deploy/docker/docker-compose.yml \
+  -f deploy/docker/docker-compose.resources.yml up -d
+go run ./cmd/chaos run --scenario cluster-smoke --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224
+docker compose -f deploy/docker/docker-compose.yml \
+  -f deploy/docker/docker-compose.resources.yml down -v
+```
+
 Start and stop:
 
 ```sh
@@ -148,7 +170,7 @@ Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a cluster fault backend:
-route-port-only filtering, CA-root rotation, cross-host WAN, process resource
-limit matrix, and long soak.
+route-port-only filtering, CA-root rotation, cross-host WAN, stricter process
+resource failure limits, and long soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.
