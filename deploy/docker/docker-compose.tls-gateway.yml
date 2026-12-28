@@ -1,0 +1,38 @@
+services:
+  a1:
+    image: nats:2.15.4
+    container_name: chaoslab-tls-gw-a1
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-a1-tls.conf:/etc/nats/nats.conf:ro
+      - ./certs:/etc/nats/certs:ro
+    ports:
+      - "44222:4222"
+      - "48222:8222"
+  a2:
+    image: nats:2.15.4
+    container_name: chaoslab-tls-gw-a2
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-a2-tls.conf:/etc/nats/nats.conf:ro
+      - ./certs:/etc/nats/certs:ro
+    ports:
+      - "44223:4222"
+  b1:
+    image: nats:2.15.4
+    container_name: chaoslab-tls-gw-b1
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-b1-tls.conf:/etc/nats/nats.conf:ro
+      - ./certs:/etc/nats/certs:ro
+    ports:
+      - "44224:4222"
+  b2:
+    image: nats:2.15.4
+    container_name: chaoslab-tls-gw-b2
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-b2-tls.conf:/etc/nats/nats.conf:ro
+      - ./certs:/etc/nats/certs:ro
+    ports:
+      - "44225:4222"

@@ -69,6 +69,8 @@ const (
 	LevelClusterAuth = "cluster-auth"
 	// LevelClusterTLSLeaf is the external Docker TLS cluster + leafnode profile.
 	LevelClusterTLSLeaf = "cluster-tls-leaf"
+	// LevelClusterTLSGateway is the external Docker mTLS two-cluster gateway profile.
+	LevelClusterTLSGateway = "cluster-tls-gateway"
 	// LevelClusterGateway is the external Docker two-cluster gateway profile.
 	LevelClusterGateway = "cluster-gateway"
 	// LevelClusterGatewayFaults is the external Docker gateway cluster failover profile.
@@ -138,7 +140,11 @@ type Config struct {
 	ClusterConfigs []string `json:"cluster_configs,omitempty"`
 	// ClusterCA is a host CA bundle path used to verify TLS cluster URLs.
 	ClusterCA string `json:"cluster_ca,omitempty"`
-	OutDir    string `json:"out_dir"`
+	// ClusterCert and ClusterKey are the host client certificate pair used
+	// for mTLS cluster listeners in cluster-tls-gateway.
+	ClusterCert string `json:"cluster_cert,omitempty"`
+	ClusterKey  string `json:"cluster_key,omitempty"`
+	OutDir      string `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the
