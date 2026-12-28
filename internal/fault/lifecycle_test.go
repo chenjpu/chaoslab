@@ -302,4 +302,11 @@ func TestProxyMilestoneHandlerAndFilters(t *testing.T) {
 		t.Fatalf("unexpected extra milestone: %+v", extra)
 	default:
 	}
+	if !p.HasMilestone("obs", MilestoneOpen) || !p.HasMilestone("obs", MilestoneEnd) {
+		t.Fatalf("milestones were not retained before ClearMilestones")
+	}
+	p.ClearMilestones()
+	if p.HasMilestone("obs", MilestoneOpen) || p.HasMilestone("obs", MilestoneEnd) {
+		t.Fatalf("ClearMilestones retained stale milestones")
+	}
 }

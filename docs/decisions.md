@@ -594,6 +594,14 @@ Linux/WSL 复跑 `heavy --duration 30s` 时暴露三类非被测库缺陷问题�
 
 **证据**（Windows 主机 Docker Engine 29.10.2 linux/amd64，`nats:2.15.4`）：`pwsh -File deploy/docker/gen-certs.ps1` 生成 CA/server/client 证书；`docker compose -f deploy/docker/docker-compose.tls-gateway.yml up -d` 四容器 Up 且 route/gateway 日志显示 TLS 出站连接注册；`cluster-tls-gateway --seed 1` 与 `--seed 2` 各 16 calls 全部 ok，四项 `cluster-check` 通过（`mtls-client-certificate-required`、`gateway-a-to-b-service` `gw_delta=8`、`gateway-b-to-a-service` `primary_delta=8`、`gateway-micro-discovery`），strict/lenient PASS、known-boundaries=0；`gofmt`（改动文件）、`go vet ./...`、`go test ./... -count=1`、`go test -race ./... -count=1` 通过；验证后 `docker compose ... down -v` 清理。
 
+## ADR-CL-045 `soak` 资源漂移采样扩展与 proxy milestone 释放（#26 续）
+
+**状态**：已采纳
+
+- **`soak` 采样扩展**：`soakSample` 新增 `fds`/`fds_known`（通过新增 `resource.FileDescriptors()` 读取 `/proc/self/fd`）、`nats_connections`、`nats_subscriptions`（汇总 `connectedConns()` 的 `NumSubscriptions()`）。baseline 与 final 采样先 `runtime.GC()`，循环中的周期采样不强制 GC；recovery 调用完成并 `waitQuiescent` 后再拍 final 样本并写 `soak-samples.json`。新增 `load/soak-resource-drift` 断言：final 无活动流/handler，goroutine 不超过 baseline+32、fd（已知时）不超过 baseline+16、NATS 连接与订阅不超过 baseline。`soak` 运行期 heap 样本会包含 harness 内存中的调用账本，最终 oracle 资源判定在释放账本后进行。
+- **长跑 harness 内存释放**：Linux/WSL 默认 5m `heavy --seed 1`（提交 `4ff4631`）共 225780 calls（185310 ok + 40470 error），13 个故障窗口、handlers 201541/201541、lenient PASS、known-boundaries=0，但 strict 报 `heap-growth`：teardown 后 heap=76,782,760 bytes vs baseline=708,000（超过 64 MiB slack）。`heap.pprof` 显示 55.17 MB 来自 `fault.(*Proxy).recordMilestone`（每个 stream 的 milestone 表在 oracle 消费后仍被 `r.proxy` 保留），另有 5.02 MB 归属 `connectFieldsFromHeaders` 的 stream 字符串。修复：`Proxy.ClearMilestones()` 清空 milestone 表，`Runner.releaseRunState` 在 oracle/cancelChecks 完成后调用并清除 milestone handler；`TestProxyMilestoneHandlerAndFilters` 增加清理断言。该问题是 harness 保留状态，不是 connectnats 泄漏。
+- **证据**：Linux/WSL `soak --seed 1 --duration 30s` 9695 calls strict/lenient PASS、known-boundaries=0；`soak-samples.json` 7 个样本，baseline→final：goroutines 52→44、fds 26→26（known=true）、NATS 连接 4→4、订阅 19→19、live=0、handlers=0；`soak-recovery` 与 `soak-resource-drift` 均通过。`gofmt`、`go vet ./...`、`go test ./...` 通过。修复后的 5m `heavy` 多 seed 复跑在后续证据记录；本轮未修改 connectnats 线协议/API/默认值。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换与 30m/2h 长时 soak 尚未实现/验证。

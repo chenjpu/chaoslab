@@ -41,6 +41,10 @@ func Snapshot(name string) model.ResourceSnapshot {
 	}
 }
 
+// FileDescriptors reports the number of open file descriptors when the OS
+// exposes /proc/self/fd.
+func FileDescriptors() (int, bool) { return fdCount() }
+
 func fdCount() (int, bool) {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
