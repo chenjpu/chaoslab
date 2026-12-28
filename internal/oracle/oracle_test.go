@@ -676,6 +676,117 @@ func TestConnectionLossBoundaryClassifiedSeparately(t *testing.T) {
 	}
 }
 
+func TestConnectionLossHandshakeFrameClassifiedSeparately(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0.Add(50*time.Millisecond), "internal")
+	call.ID = "call-handshake"
+	call.StreamID = "stream-handshake"
+	call.Procedure = "/svc09/Echo"
+	call.ErrorMessage = "frame msg before ready"
+	call.EndedAt = t0.Add(150 * time.Millisecond)
+	faults := []model.FaultWindow{{
+		ID: "fault-09-nats-stop", Kind: "nats-stop",
+		StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	report := Evaluate(Input{
+		Calls:                 []model.CallRecord{call},
+		Faults:                faults,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("handshake boundary reported as violation: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if len(report.KnownBoundaries) != 1 {
+		t.Fatalf("known boundaries = %+v, want handshake boundary", report.KnownBoundaries)
+	}
+	boundary := report.KnownBoundaries[0]
+	if boundary.Kind != "connection-loss-handshake-frame" || boundary.CallID != call.ID ||
+		boundary.StreamID != call.StreamID || boundary.ClientCode != "internal" ||
+		len(boundary.Faults) != 1 || boundary.Faults[0] != "nats-stop" {
+		t.Fatalf("handshake boundary lacks attribution: %+v", boundary)
+	}
+
+	// The same frame error outside any connection-loss window stays a real
+	// protocol failure.
+	outside := call
+	outside.StartedAt = t0.Add(5 * time.Second)
+	outside.EndedAt = t0.Add(5*time.Second + 100*time.Millisecond)
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{outside},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 {
+		t.Fatalf("out-of-window handshake error classified: %+v", report.KnownBoundaries)
+	}
+	if countRule(report.Strict, "error-code-not-allowed") != 1 || countRule(report.Lenient, "error-code-not-allowed") != 1 {
+		t.Fatalf("out-of-window handshake error not reported: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+
+	// A different internal error during a connection-loss window is not
+	// absorbed by the handshake classifier.
+	other := call
+	other.ID = "call-other-internal"
+	other.ErrorMessage = "unexpected server state"
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{other},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Strict, "error-code-not-allowed") != 1 {
+		t.Fatalf("unrelated internal error misclassified: boundaries=%+v strict=%v", report.KnownBoundaries, report.Strict)
+	}
+}
+
+func TestConnectionLossResponseFrameClassifiedSeparately(t *testing.T) {
+	t0 := baseTime()
+	call := failingCall(t0.Add(50*time.Millisecond), "unimplemented")
+	call.ID = "call-response-frame"
+	call.StreamID = "stream-response-frame"
+	call.Procedure = "/svc01/Collect"
+	call.Shape = model.ShapeClient
+	call.ErrorMessage = "unary stream has zero messages"
+	call.EndedAt = t0.Add(150 * time.Millisecond)
+	faults := []model.FaultWindow{{
+		ID: "fault-04-proxy-flap", Kind: "proxy-flap",
+		StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	report := Evaluate(Input{
+		Calls:                 []model.CallRecord{call},
+		Faults:                faults,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("response-frame boundary reported as violation: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if len(report.KnownBoundaries) != 1 || report.KnownBoundaries[0].Kind != "connection-loss-response-frame" {
+		t.Fatalf("known boundaries = %+v, want response-frame boundary", report.KnownBoundaries)
+	}
+
+	// A bidi call with the same error message is not a client-stream response
+	// loss and stays a real failure during the fault window.
+	bidi := call
+	bidi.ID = "call-bidi-zero"
+	bidi.Shape = model.ShapeBidi
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{bidi},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Strict, "error-code-not-allowed") != 1 {
+		t.Fatalf("bidi zero-message error misclassified: boundaries=%+v strict=%v", report.KnownBoundaries, report.Strict)
+	}
+}
+
 func TestExpectedErrorBehavior(t *testing.T) {
 	t0 := baseTime()
 	call := okCall(t0)

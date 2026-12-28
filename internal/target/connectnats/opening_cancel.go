@@ -79,20 +79,7 @@ func (r *Runner) executeOpeningCancel(ctx context.Context) error {
 		"ledger_rows": r.ledgerRows.Load(),
 	})
 
-	r.setPhase("final")
-	if err := r.waitConnected(3 * time.Second); err != nil {
-		r.warn("final: " + err.Error())
-	}
-	finalSide := ""
-	if state := r.currentMount(mountPrimary); state != nil {
-		finalSide = state.side
-	}
-	r.runMicroChecks("final", finalSide)
-	r.waitQuiescent(r.drainWindow())
-	r.lateMetrics = r.metrics.Snapshot("late", int(r.ledgerRows.Load()))
-	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
-		r.warn("artifact: metrics-late.json: " + err.Error())
-	}
+	r.finishFinalPhase()
 	return nil
 }
 

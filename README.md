@@ -193,7 +193,7 @@ docker compose -f deploy/docker/docker-compose.yml down -v
 - 标记了 `expect_no_header`/`expect_no_trailer` 的定向调用在终态后不得让迟到响应 header/trailer 进入 `CallInfo`（`late-response-header-visible` / `late-response-trailer-visible`）。
 - 每个 metrics side 必须满足 `Started - Ended == Live` 且最终 `Live == 0`（early 快照由 strict 检查，late 快照由 lenient 检查）；每个 `StreamStarted`/`StreamEnded` 必须配对，重复开始/无开始结束报 `stream-pairing`，并带 `side`/`procedure`/`stream_id`/`kind`。仍在活动的流按 side/procedure/stream_id/age 报告 `streams-not-drained`，默认观察窗口 `--drain-window` 5s；含连接丢失类故障时使用 `--connection-drain-window`（默认 10s）。服务端 handler 未退出报 `handler-not-exited`（带 call_id/procedure/stream_id/age）。
 - 定向调用可用 `expect_cancel` 声明客户端应发布 cancel 且服务端流应以 `canceled` 结束（deadline 调用允许 `deadline_exceeded`）：代理未观察到 cancel 里程碑报 `cancel-not-published`，服务端终态码不符报 `cancel-not-consumed`。`opening-cancel`、`late-frame` 的 ready/headers cancel 类、`cancel-loss`、`restart-opening` 显式停止类已启用该断言。
-- **连接丢失已知边界单列**：当服务端流/handler 在快照时仍存活，且其对应调用在重叠的连接丢失故障窗口（`proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload`，含故障后 3s 宽限）内以 `unavailable`/`deadline_exceeded`/`data_loss` 结束时，该残留归入 `oracle.known_boundaries`（`connection-loss-stream` / `connection-loss-handler`），写入 `summary.json` 的 `known_boundary_count` 并在 `report.md` 单列，不计入 strict/lenient 违规；显式 Transport 停止（`canceled`/协议错误/无对应调用的客户端流残留）仍报 `streams-not-drained` / `handler-not-exited`。客户端侧残留与故障窗口外的残留也始终是真实失败。
+- **连接丢失已知边界单列**：当服务端流/handler 在快照时仍存活，且其对应调用在重叠的连接丢失故障窗口（`proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload`，含故障后 3s 宽限）内以 `unavailable`/`deadline_exceeded`/`data_loss` 结束时，该残留归入 `oracle.known_boundaries`（`connection-loss-stream` / `connection-loss-handler`）；同一窗口内客户端因 `ready` 丢失、后续帧被 nats.go 重连缓冲投递而得到的 `internal`（文案精确为 `frame msg before ready` 或 `frame headers before ready`）归为 `connection-loss-handshake-frame`，client-streaming 调用的单条响应 `msg` 丢失而成功 `end` 到达导致的 `unimplemented`（文案精确为 `unary stream has zero messages`）归为 `connection-loss-response-frame`。这些记录写入 `summary.json` 的 `known_boundary_count` 并在 `report.md` 单列，不计入 strict/lenient 违规；显式 Transport 停止（`canceled`/协议错误/无对应调用的客户端流残留）仍报 `streams-not-drained` / `handler-not-exited`。客户端侧残留、故障窗口外的残留、其他 `internal` 错误以及其他 shape 的零消息错误也始终是真实失败。
 - 最终 goroutine/fd/heap 相对基线不能无界增长：strict slack 为 goroutine 8、fd 8、heap 64 MiB；lenient slack 为 goroutine 32、fd 32、heap 256 MiB。最终快照前会释放 harness 自己持有的账本内存。
 
 两套判定的差异：
@@ -250,6 +250,13 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - **`WithHeaderMaxBytes` 计入整帧全部 header**：包含 ready/协议头（ready 帧约 155–192 字节），预算过小（如 64/80）会先拒绝 ready；需预算 ≥300 才能覆盖握手并观察响应 metadata 超限（场景 `framed-response-header-budget`、`framed-response-metadata-budget`）。
 - **open 内嵌首消息计入 `WithStreamMaxBytes`**：首条消息随 open 帧到达时同样受 stream budget 约束，超限在 handler 启动前以 `resource_exhausted: stream buffered ...` 拒绝（`server_dispatch.go`；场景 `open-embedded-over-budget`）。
 - **构造期选项校验**：负值、`WithWindow(0)` 必须配 `WithStreamMaxBytes`、keepalive `timeout >= 2*interval` 等非法配置仅在构造期拒绝，归 `hardening`，不计入 bug 数；由 `repro/optionmatrix` 的 `TestProbeWindowAndReadBufferMatrix/option_validation` 覆盖。
+
+### 连接丢失相关已知边界（known-boundary，不计 finding）
+
+- **opening 握手后 `ready` 丢失**：客户端已发出 `open`、服务端已开始流并发布 `ready`，但 broker 重启/断链丢失 `ready` 时，客户端按 `protocol.md` §10.5 宽限期结束移除路由且不再发 cancel；服务端流保留到客户端声明的调用 deadline 或 keepalive 超时（`heavy` 默认 `call_timeout=30s`）。harness 的最终阶段会先排空残留流再拍 micro STATS 与 `metrics-late`（ADR-CL-043），`quiesce-timeout` 事件带活动流明细。
+- **`max_payload` 降级下的 `Maximum Payload Violation`**：并发 1 MiB 负载时，降级 `max_payload` 后仍在飞/排队的超限帧会被 NATS server 以 `-ERR 'Maximum Payload Violation'` 断开；nats.go 对该 `-ERR` 永久关闭连接且不自动重连。`degradeMaxPayload` 在恢复 8 MiB 基线后重建被关闭的 client/mount/monitor 连接（mount 以新 generation 重新挂载），并记录 `load/connection-repair`；这不是 `connectnats` 的错误码问题。
+- **`ready` 之后帧跨重连投递**：`ready` 丢失而后续 `msg`/`headers` 被 nats.go pending buffer 重连后投递时，客户端按 `protocol.md` §12.1 返回 `internal: frame msg before ready`（或 `frame headers before ready`）；oracle 仅在连接丢失故障窗口内将其归类为 `connection-loss-handshake-frame` known-boundary（ADR-CL-043）。
+- **client-streaming 响应消息丢失**：client-streaming 的唯一响应 `msg` 在断链中丢失而带 trailer 的成功 `end` 帧到达时，客户端按 `protocol.md` §10.3 返回 `unimplemented: unary stream has zero messages`；oracle 仅在连接丢失故障窗口内将该精确文案且 `shape=client` 的调用归类为 `connection-loss-response-frame` known-boundary（ADR-CL-043）。
 
 ## 与 trustlab 的分工
 

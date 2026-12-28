@@ -303,10 +303,22 @@ func (r *Runner) execute(ctx context.Context) error {
 		"ledger_rows": r.ledgerRows.Load(),
 	})
 
+	r.finishFinalPhase()
+	return nil
+}
+
+// finishFinalPhase waits for residual streams to drain, captures the final
+// micro discovery checks, and records the late metrics snapshot. Draining
+// before the STATS snapshot keeps the oracle's STATS-versus-metrics
+// reconciliation at one stable point in time: a server stream orphaned by a
+// lost opening handshake can outlive the ordinary drain window until the
+// client-declared call deadline.
+func (r *Runner) finishFinalPhase() {
 	r.setPhase("final")
 	if err := r.waitConnected(3 * time.Second); err != nil {
 		r.warn("final: " + err.Error())
 	}
+	r.waitQuiescent(r.drainWindow() + r.cfg.CallTimeout)
 	finalSide := ""
 	if state := r.currentMount(mountPrimary); state != nil {
 		finalSide = state.side
@@ -317,7 +329,6 @@ func (r *Runner) execute(ctx context.Context) error {
 	if err := r.store.WriteJSON("metrics-late.json", r.lateMetrics); err != nil {
 		r.warn("artifact: metrics-late.json: " + err.Error())
 	}
-	return nil
 }
 
 // runProbeSet runs deterministic, sequential calls over either the normal
@@ -710,13 +721,18 @@ func (r *Runner) degradeMaxPayload(ctx context.Context, active time.Duration, se
 			"pid":         r.natsProc.Pid(),
 			"max_payload": maxPayload,
 		})
-		return r.waitConnected(5 * time.Second)
+		return nil
 	}
 
 	down("degrade")
 	if err := up(degradedConf, degradedMaxPayload); err != nil {
 		addErr(err)
 	} else {
+		// Let connections that survived the restart reconnect before the
+		// oversized probe. A connection nats.go closed permanently after a
+		// Maximum Payload Violation is rebuilt only once the baseline
+		// max_payload is restored.
+		r.waitConnectedOrClosed(500 * time.Millisecond)
 		r.event("load", "max-payload-degraded", "nats-server max_payload lowered", map[string]any{
 			"max_payload": degradedMaxPayload,
 		})
@@ -744,8 +760,133 @@ func (r *Runner) degradeMaxPayload(ctx context.Context, active time.Duration, se
 	down("restore")
 	if err := up(r.natsBaseConf, baselineMaxPayload); err != nil {
 		addErr(err)
+	} else {
+		if err := r.repairClosedConnections(); err != nil {
+			addErr(err)
+		}
+		addErr(r.waitConnected(5 * time.Second))
 	}
 	return errors.Join(errs...)
+}
+
+// waitConnectedOrClosed waits until every tracked connection is either
+// reconnected or permanently closed. It gives up after timeout so a closed
+// connection never blocks the degraded max_payload window.
+func (r *Runner) waitConnectedOrClosed(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pending := false
+		for _, entry := range r.connectedConns() {
+			if !entry.conn.IsConnected() && !entry.conn.IsClosed() {
+				pending = true
+				break
+			}
+		}
+		if !pending {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// repairClosedConnections rebuilds the client, mount, and monitor connections
+// that nats.go closed permanently with a protocol error while max_payload was
+// degraded. A maximum payload violation is fatal to a nats.go connection, so
+// these connections never reconnect on their own after the baseline config is
+// restored. Mount connections are remounted with a new generation so their
+// metrics side and micro discovery identity match the new connection.
+func (r *Runner) repairClosedConnections() error {
+	var errs []error
+	r.clientMu.RLock()
+	clientConn := r.clientConn
+	r.clientMu.RUnlock()
+	if clientConn == nil || clientConn.IsClosed() {
+		oldTransport, oldConn, err := r.swapClientTransport()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("rebuild client connection: %w", err))
+		} else {
+			if oldTransport != nil {
+				if closeErr := oldTransport.Close(); closeErr != nil {
+					errs = append(errs, fmt.Errorf("close old client transport: %w", closeErr))
+				}
+			}
+			if oldConn != nil && !oldConn.IsClosed() {
+				oldConn.Close()
+			}
+			r.event("load", "connection-repair", "client connection rebuilt after max_payload protocol close", map[string]any{
+				"target": "client",
+			})
+		}
+	}
+	mounts := []string{mountPrimary}
+	if len(r.topo.Replica) > 0 {
+		mounts = append(mounts, mountReplica)
+	}
+	for _, name := range mounts {
+		conn := r.mountConns[name]
+		if conn != nil && !conn.IsClosed() {
+			continue
+		}
+		if err := r.rebuildMountConnection(name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.monitorConn == nil || r.monitorConn.IsClosed() {
+		monitor, err := r.connectNats("chaos-monitor-repair")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("rebuild monitor connection: %w", err))
+		} else {
+			r.monitorConn = monitor
+			r.event("load", "connection-repair", "monitor connection rebuilt after max_payload protocol close", map[string]any{
+				"target": "monitor",
+			})
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// rebuildMountConnection shuts down the service mounted on a permanently
+// closed connection, dials a fresh connection, and mounts a new generation on
+// the same mount name.
+func (r *Runner) rebuildMountConnection(name string) error {
+	services := allServiceIndexes(len(r.topo.Services))
+	withMicro := true
+	if name == mountReplica {
+		services = append([]int(nil), r.topo.Replica...)
+		withMicro = false
+	}
+	if old := r.currentMount(name); old != nil && old.service != nil {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := old.service.Shutdown(sctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("shutdown mount %s on closed connection: %w", name, err)
+		}
+		r.event("load", "mount-shutdown", "service mount shut down", map[string]any{
+			"mount": name,
+			"side":  old.side,
+			"error": "",
+		})
+	}
+	if oldConn := r.mountConns[name]; oldConn != nil && !oldConn.IsClosed() {
+		oldConn.Close()
+	}
+	conn, err := r.connectNats("chaos-mount-" + name + "-repair")
+	if err != nil {
+		return fmt.Errorf("reconnect mount %s: %w", name, err)
+	}
+	r.mountConns[name] = conn
+	started := time.Now()
+	state, err := r.mountOne(name, services, withMicro)
+	if err != nil {
+		return fmt.Errorf("remount %s after connection repair: %w", name, err)
+	}
+	r.event("load", "connection-repair", "mount connection rebuilt after max_payload protocol close", map[string]any{
+		"target":     "mount:" + name,
+		"side":       state.side,
+		"elapsed_ms": float64(time.Since(started).Microseconds()) / 1000,
+	})
+	return nil
 }
 
 // rebuildClient swaps in a fresh transport and client, then closes or shuts

@@ -875,8 +875,10 @@ func (r *Runner) waitQuiescent(timeout time.Duration) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	snapshot := r.metrics.Snapshot("quiesce", int(r.ledgerRows.Load()))
 	r.event(r.currentPhase(), "quiesce-timeout", "streams were still live after the quiescence window", map[string]any{
-		"live": r.metrics.Live(),
+		"live":    len(snapshot.LiveStreams),
+		"streams": snapshot.LiveStreams,
 	})
 }
 
