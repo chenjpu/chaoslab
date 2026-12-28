@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -50,6 +50,7 @@ Run flags:
   --connection-drain-window  wider drain window when connection-loss faults ran (default 10s)
   --faults         comma-separated fault list, "none", or omit for profile default
   --frame-faults   semicolon-separated frame-level rules (direction/action/frames/procedures/methods/streams/arm_at/delay/chunk/count)
+  --cluster-urls   comma-separated external NATS cluster URLs for cluster-smoke (skips local nats-server/proxy)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -104,6 +105,7 @@ func list() {
 	fmt.Println("  reconnect-patterns targeted long outage past MaxReconnects, multi-endpoint failover, reconnect storm with transport churn and queue-group membership change; default 10s, 1 worker, 5 services")
 	fmt.Println("  burst   targeted workload shape matrix: zero-message streams, payload 0/1/1MiB boundaries, long server/client/bidi streams, and mixed concurrent calls; default 10s, 2 workers, 5 services")
 	fmt.Println("  compound-faults targeted overlapping fault profiles (delay+client-cancel, flap+service-shutdown, bandwidth+client-restart) with recorded overlap graph; default 10s, 2 workers, 5 services")
+	fmt.Println("  cluster-smoke external NATS cluster connectivity, cross-node routing, queue-group distribution, and micro PING/INFO/STATS consistency; requires --cluster-urls")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
@@ -135,6 +137,7 @@ func runScenario(args []string) int {
 	connectionDrainWindow := fs.Duration("connection-drain-window", 0, "per-stream drain observation window when connection-loss faults ran")
 	faultSpec := fs.String("faults", "", "comma-separated faults, or none")
 	frameFaultSpec := fs.String("frame-faults", "", "semicolon-separated frame fault rules")
+	clusterURLsSpec := fs.String("cluster-urls", "", "comma-separated external NATS cluster URLs for cluster-smoke")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -154,6 +157,11 @@ func runScenario(args []string) int {
 		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
 		return 2
 	}
+	clusterURLs, err := parseClusterURLs(*clusterURLsSpec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
+		return 2
+	}
 	cfg := model.Config{
 		Scenario:              *scenario,
 		Seed:                  *seed,
@@ -166,6 +174,7 @@ func runScenario(args []string) int {
 		ConnectionDrainWindow: *connectionDrainWindow,
 		FaultSet:              faultSet,
 		FrameFaults:           frameFaults,
+		ClusterURLs:           clusterURLs,
 		OutDir:                *outDir,
 	}
 
@@ -213,6 +222,22 @@ func parseFaults(spec string) ([]string, error) {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return nil, fmt.Errorf("empty fault name in %q", spec)
+		}
+		out = append(out, part)
+	}
+	return out, nil
+}
+
+func parseClusterURLs(spec string) ([]string, error) {
+	if strings.TrimSpace(spec) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(spec, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty cluster URL in %q", spec)
 		}
 		out = append(out, part)
 	}

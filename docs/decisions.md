@@ -437,9 +437,24 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过。
 - 实跑 `burst --seed 1`（30 calls）：strict/lenient PASS；`summary.json` `schema_version="1.0"`，`calls.jsonl` 30/30 行 `schema_version="1.0"`。
 
+## ADR-CL-030 本地 Docker 三节点集群与 `cluster-smoke` 外部集群目标骨架（#15/#16/#24 基础）
+
+**状态**：已采纳
+
+为了让集群/route/micro 测试在可控、可销毁环境进行，同时不污染共享开发集群（`sys.dev`/`veas.dev`），新增本地 Docker 三节点 NATS 集群与 `cluster-smoke` 外部 target 场景：
+
+- **`deploy/docker/`**：`docker-compose.yml` + `nats-1/2/3.conf`，镜像固定 `nats:2.15.4`，3 节点组成 `chaoslab` cluster，内部 route 端口 `6222`，宿主客户端端口映射为 `14222/14223/14224`（node-1 monitoring `18222`），避开本机可能占用的默认 4222。README 给出 `docker compose up -d` / `down -v` 与运行命令。仅用于本地一次性测试环境。
+- **外部集群目标**：`model.Config` 增加 `ClusterURLs`，CLI 增加 `--cluster-urls`（逗号分隔）；仅 `cluster-smoke` 允许且必须提供，其他场景设置该参数会在 `ResolveConfig` 被拒绝。`Runner.setup` 检测到 `ClusterURLs` 时走 `setupCluster`：不启动本地 `nats-server`，不创建 loopback 代理，直接连接外部 URL；client/monitor 使用全部 URL，primary mount 只连第一个 URL、replica mount 只连第二个 URL（不足两个时回退全部），从而在真实 cluster route 上验证跨节点路由和 queue-group 分布。事件 `setup/cluster-target`、`setup/cluster-nodes` 记录 URL 与实际 `ConnectedServerName`。
+- **`cluster-smoke` 场景**：默认 `duration=10s`、`workers=1`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝 `--faults`/`--frame-faults`。加载阶段两轮对全部服务跑 unary/client-stream/server-stream/bidi 四形状；随后对 replicated service 发 32 次调用并用 metrics side 增量断言 primary 与 replica 双方均分担（`cross-node-queue-group`）；再验证 `$SRV.PING/INFO/STATS` 与未知 discovery 名称拒绝。`executeFlowScenario` 的 initial/final micro checks 继续由 oracle 校验身份/endpoint/queue group，并按最终 primary generation 的 metrics side 对账 STATS（`micro-metrics-mismatch`）。内部检查写入 `load/cluster-check` 与合成 `MicroCheck`（失败时 strict/lenient 同时失败）。
+- **边界**：本轮只完成集群连通性、跨节点路由、queue-group、micro 发现与 STATS/metrics 对账的**只读/非破坏性骨架**；容器 stop/start、route 分区、netem、reload、lame-duck、ACL/auth、TLS、leaf/gateway、长时 soak 等破坏性或拓扑故障后端尚未接入，`cluster-smoke` 不声称覆盖这些项。未修改 `connectnats-go` 线协议/API/默认值。共享 context `sys.dev`/`veas.dev` 不作为破坏性故障目标。
+
+**证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 容器 3 节点）：
+- `docker compose -f deploy/docker/docker-compose.yml up -d` 后 3 容器 Up；`go run ./cmd/chaos run --scenario cluster-smoke --seed 1 --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224`：72 calls 全部 ok，handlers 72/72，strict/lenient PASS、known-boundaries=0；事件记录 `primary_server=nats-1`、`replica_server=nats-2`、`client_server=nats-3`、`monitor_server=nats-2`，queue-group `primary_delta=13 replica_delta=19`，`$SRV.PING`/`INFO`/`STATS`（requests=8）均通过；`--seed 2` 72 calls PASS；`go run -race` 72 calls PASS。
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `cluster-smoke` 默认值、缺少 `--cluster-urls` 拒绝、非集群场景携带 `--cluster-urls` 拒绝、非空 faults/frame-faults 拒绝。验证后已 `docker compose down -v` 清理容器与网络。
+
 ## 已知限制
 
-- 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）与 `cluster-smoke` 只读外部集群场景，但容器 stop/start、route 分区、netem、ACL/auth、配置重载、lame-duck、TLS、leaf/gateway、跨机 WAN 与长时 soak 的集群故障后端尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

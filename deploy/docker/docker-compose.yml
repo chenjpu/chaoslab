@@ -1,0 +1,24 @@
+services:
+  nats-1:
+    image: nats:2.15.4
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-1.conf:/etc/nats/nats.conf:ro
+    ports:
+      - "14222:4222"
+      - "18222:8222"
+  nats-2:
+    image: nats:2.15.4
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-2.conf:/etc/nats/nats.conf:ro
+    ports:
+      - "14223:4222"
+  nats-3:
+    image: nats:2.15.4
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - ./nats-3.conf:/etc/nats/nats.conf:ro
+    ports:
+      - "14224:4222"
+
