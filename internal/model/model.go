@@ -60,6 +60,9 @@ const (
 	// LevelClusterFaults is the external Docker cluster node kill/stop/restart
 	// and failover profile.
 	LevelClusterFaults = "cluster-faults"
+	// LevelClusterNetworkFaults is the external Docker cluster route-partition
+	// and netem profile.
+	LevelClusterNetworkFaults = "cluster-network-faults"
 )
 
 // Call outcomes recorded in the ledger.
@@ -111,7 +114,10 @@ type Config struct {
 	// ClusterContainers maps each ClusterURLs entry to a disposable Docker
 	// container name used by cluster-faults for node kill/stop/start.
 	ClusterContainers []string `json:"cluster_containers,omitempty"`
-	OutDir            string   `json:"out_dir"`
+	// ClusterNetContainers maps each ClusterURLs entry to a disposable
+	// network-namespace sidecar used by cluster-network-faults for iptables/tc.
+	ClusterNetContainers []string `json:"cluster_net_containers,omitempty"`
+	OutDir               string   `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the
@@ -272,7 +278,7 @@ type CancelCheck struct {
 // connection and leave server-side streams to keepalive expiry.
 func ConnectionLossFaultKind(kind string) bool {
 	switch kind {
-	case "proxy-cut", "proxy-flap", "nats-kill", "nats-stop", "max-payload":
+	case "proxy-cut", "proxy-flap", "nats-kill", "nats-stop", "max-payload", "route-partition":
 		return true
 	default:
 		return false

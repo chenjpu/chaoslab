@@ -52,6 +52,7 @@ var strictFaultCodes = map[string]map[string]bool{
 	"client-cancel":    {"canceled": true, "deadline_exceeded": true},
 	"client-restart":   {"canceled": true, "unavailable": true, "deadline_exceeded": true},
 	"client-shutdown":  {"canceled": true, "unavailable": true, "deadline_exceeded": true},
+	"route-partition":  {"unavailable": true, "deadline_exceeded": true, "data_loss": true},
 }
 
 var lenientTransportCodes = map[string]bool{

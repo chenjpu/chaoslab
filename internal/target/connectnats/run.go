@@ -205,6 +205,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == clusterFaultsScenario {
 		return r.executeClusterFaults(ctx)
 	}
+	if r.cfg.Scenario == clusterNetworkFaultsScenario {
+		return r.executeClusterNetworkFaults(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)
