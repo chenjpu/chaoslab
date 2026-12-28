@@ -346,6 +346,27 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - 默认参数：`--seed 1` 309 calls（34 个 variant 全部命中，各 8–12 次），handlers 282/282 active=0，`drain_errors=0`，strict/lenient PASS；`--seed 2` 307 calls PASS。
 - 开发期实跑暴露并修正的 harness 问题：`client-concurrent-slot` 主方法 spec 误用 unary 形状导致客户端槽在收到响应后释放（改为 server-stream 形状，无 deadline 的拒绝调用另建 unary side method）；`server-read-max` 与 `bad-gzip-request` 断言 handler 不运行有误（两者 handler 会启动后在 `Receive` 报错，移除该断言）；原始请求 reply subject 的 token 结构使所有调用共用 streamID `limits`，在当前 `server:limits` side 上并发触发 `stream-pairing` 误报（改为把唯一 procedure 压平为单 token 的 `_INBOX.lim.<token>.resp`/`.req`）。
 
+## ADR-CL-025 `replica-failover` 多 mount、queue group 与 micro 一致性定向场景（#21）
+
+**状态**：已采纳
+
+#21 需要把多 mount 并存、`WithQueueGroup` 分布、主 mount `Shutdown` 后 replica 接管、重新 `Mount` 后 generation 路由与 `$SRV.PING/INFO/STATS` 一致性从零散探针/随机负载提升为确定性定向场景。新增 scenario `replica-failover`（level 同名），默认 `duration=10s`、`workers=1`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/replica_failover.go`，复用 `executeFlowScenario` 的 initial/final micro checks、metrics 与资源快照；固定执行 3 轮（不依赖随机负载时长），每轮在同一 NATS 进程与共享客户端上验证下列不变量，失败时写入 `load/replica-check` 事件与合成 `MicroCheck`（非 OK 的检查由 oracle 以 `micro-check` 在 strict/lenient 同时失败）。
+
+每轮不变量：
+- **queue group 分布**：主 mount 与 replica mount 同时在线时，对 replicated service 的 32 次 `Ping` 必须同时增加 `server:primary#gN` 与 `server:replica#g1` 的 `Ended` 计数（两者都大于 0）；remount 后的新 generation 再发 24 次调用，同样必须由新 primary 与 replica 双方分担。
+- **Shutdown 后 replica 接管**：对主 mount 调用 `Service.Shutdown` 后，旧 generation 的 `$SRV.PING.<name>` 必须不再应答（`microRequest` 返回错误），replicated service 的 8 次调用全部成功且计数只落在 replica mount；非 replicated service 的 3 次调用必须为 `unavailable`（计划显式写 `ExpectedCode=unavailable`，由 oracle 校验，不视为故障期外错误）。
+- **remount 后新 generation**：重新 `Mount` 主服务子树（含 `WithMicroDiscovery`）后 generation 递增为新的 `server:primary#gN`；`$SRV.PING.<name>` 的实例 ID 必须与上一 generation 不同，name/version 与原期待值一致；`$SRV.STATS.<name>` 在新 generation 上计数器从 0 开始，随后对非 replicated service 的 2 次调用使真实路由打到新 generation 且 `STATS` 的 `Ping` endpoint `NumRequests==2`。
+- **未知 discovery 与并发读取**：`$SRV.PING.<name>-missing` 必须返回错误；3 轮结束后 8 个并发 `$SRV.PING.<name>` 必须全部返回同一个当前 generation ID。最终 `executeFlowScenario` 的 final micro checks 继续校验全部服务的 PING/INFO 身份与 endpoint/queue group，并用最终 generation 的 metrics side 对账 STATS 的 requests/errors（oracle 原有 `micro-metrics-mismatch` 规则）。
+
+**边界与不做**：
+- 场景不修改被测库，也不注入代理/连接故障；跨机重连、多 endpoint failover、Transport/Client churn 留给 #22，lame-duck/ACL/reload 等环境类仍属于后续 Linux 拓扑任务。
+- 只验证真实 `nats-server` 单进程上的 queue group 与 micro 适配器行为；不把多进程/集群 route 分布写成已验证。
+- 运行结果未发现 `connectnats-go` 新缺陷，因此不新增 finding/编号，仅登记场景与运行证据。
+
+**证据**（Go 1.28rc1，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...` 通过；`profiles_test.go` 覆盖 `replica-failover` 默认值与拒绝 `--faults`/`--frame-faults`。
+- `go run ./cmd/chaos run --scenario replica-failover --seed 1`：213 calls（204 ok + 9 预期 `unavailable`），handlers 204/204 active=0，28 项 `load` 断言全部通过，最终 micro checks 53 项（initial/final PING/INFO/STATS）0 失败，strict/lenient PASS、known-boundaries=0；`--seed 2`：213 calls PASS；`go run -race` 同参数 213 calls PASS。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。

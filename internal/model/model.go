@@ -42,6 +42,9 @@ const (
 	LevelProtocolAdversarial = "protocol-adversarial"
 	// LevelResourceLimits is the targeted option/resource-limit matrix profile.
 	LevelResourceLimits = "resource-limits"
+	// LevelReplicaFailover is the targeted multi-mount, queue-group, replica
+	// failover, and micro discovery consistency profile.
+	LevelReplicaFailover = "replica-failover"
 )
 
 // Call outcomes recorded in the ledger.
