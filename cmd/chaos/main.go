@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -115,6 +115,7 @@ func list() {
 	fmt.Println("  cluster-reload Docker cluster SIGHUP config reload (max_payload) validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-auth Docker cluster ACL/auth permissions and password reload validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-tls-leaf TLS Docker cluster + leafnode bridge validation; requires four --cluster-urls (3 hub + leaf) and --cluster-ca")
+	fmt.Println("  cluster-gateway two independent NATS clusters connected through gateways; requires at least four --cluster-urls (2 per cluster)")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")

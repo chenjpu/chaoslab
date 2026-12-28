@@ -69,6 +69,8 @@ const (
 	LevelClusterAuth = "cluster-auth"
 	// LevelClusterTLSLeaf is the external Docker TLS cluster + leafnode profile.
 	LevelClusterTLSLeaf = "cluster-tls-leaf"
+	// LevelClusterGateway is the external Docker two-cluster gateway profile.
+	LevelClusterGateway = "cluster-gateway"
 )
 
 // Call outcomes recorded in the ledger.
