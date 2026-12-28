@@ -645,9 +645,22 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **证据**：Docker `nats:2.15.4`，`cluster-auth --seed 1/--seed 2` 各 6 项 `cluster-check` 全通过、strict/lenient PASS（4 项原有检查 + 2 项新增；1 call recovery）；`cluster-tls-gateway --seed 1/--seed 2` 各 16 calls、5 项 `cluster-check` 全通过、strict/lenient PASS、known-boundaries=0；`gofmt`、`go test ./...` 通过；验证后容器均 `down -v` 清理。未修改 connectnats 线协议/API/默认值。
 - **仍保留边界**：进程 CPU/内存/fd 资源限制矩阵、其他 NATS 版本（当前仅 2.15.4 与 2.11.17-alpine）、证书轮换、SIGTERM/SIGINT 平台专项与 2h+ soak 未完成。
 
+## ADR-CL-050 `cluster-cert-rotation`：TLS 叶证书运行中轮换（#25 续）
+
+**状态**：已采纳
+
+新增 `cluster-cert-rotation` 场景（复用 `docker-compose.tls-gateway.yml` 与 4 个 `nats:2.15.4` 容器，4 个 `tls://` URL、`--cluster-ca`/`--cluster-cert`/`--cluster-key` 与 4 个 `--cluster-containers`，且 `ca.key` 位于 `--cluster-ca` 同目录）：场景在 B1 挂载 `/gw/GwEcho`，先完成 4 次 baseline gateway 调用；随后用 Go `crypto/x509` 以同一 CA 签发新的 server/client 叶证书覆盖宿主 `certs/`（不改变 CA），向 4 个容器发送 `SIGHUP` 重载。校验方式：
+
+- `rotated-server-cert-active`：读取 NATS 明文 INFO 行后在原始 TCP 上执行 TLS 握手（NATS tls:// 先 INFO 再升级），要求 A1 与 B1 呈现的服务器证书序列号等于新签发序列号；
+- `post-rotation-gateway-calls` / `post-rotation-reverse-calls`：使用新 client 证书新建 mTLS 客户端，A1->B1 gateway 调用 4 次与 B1->A1 主服务调用 4 次均成功且 metrics delta=4；
+- `post-rotation-micro-discovery`：monitor 的 `$SRV.PING` 仍成功；
+- defer 恢复原始 `ca.key`/server/client 文件并向 4 个容器发 SIGHUP，清理后宿主证书 hash 保持不变。
+
+**证据**（Windows Docker Engine 29.10.2 linux/amd64，nats:2.15.4）：`cluster-cert-rotation --seed 1` 与 `--seed 2` 各 12 calls、5 项 `cluster-check` 全通过（新 server 序列号 `188065449398443899628305178487513183652` 在 A1/B1 生效），strict/lenient PASS、known-boundaries=0；`server.crt`/`client.crt` hash 在运行后恢复一致；`gofmt`、`go test ./...` 通过；验证后 `docker compose ... down -v` 清理。边界：同一 CA 下的叶证书轮换；CA 根证书轮换未实现（需要同步更新所有客户端 RootCAs 与节点配置）。未修改 connectnats 线协议/API/默认值。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换、其他 NATS 版本/进程资源限制矩阵与 2h+ 长时 soak 尚未全部实现/验证。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、其他 NATS 版本/进程资源限制矩阵与 2h+ 长时 soak 尚未全部实现/验证。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

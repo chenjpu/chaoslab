@@ -124,10 +124,31 @@ certificate is rejected and that a client without the cluster CA fails server
 certificate verification, then mounts `/gw/GwEcho` on B1 and verifies mTLS
 gateway calls in both directions plus `$SRV.PING` through the monitor.
 
+Leaf certificate rotation reuses the same compose file and dev certificates
+(`ca.key` must be next to `ca.crt`; the scenario backs up and restores the
+server/client leaf files in `certs/`):
+
+```sh
+docker compose -f deploy/docker/docker-compose.tls-gateway.yml up -d
+go run ./cmd/chaos run --scenario cluster-cert-rotation --seed 1 \
+  --cluster-urls tls://127.0.0.1:44222,tls://127.0.0.1:44223,tls://127.0.0.1:44224,tls://127.0.0.1:44225 \
+  --cluster-ca deploy/docker/certs/ca.crt \
+  --cluster-cert deploy/docker/certs/client.crt \
+  --cluster-key deploy/docker/certs/client.key \
+  --cluster-containers chaoslab-tls-gw-a1,chaoslab-tls-gw-a2,chaoslab-tls-gw-b1,chaoslab-tls-gw-b2
+docker compose -f deploy/docker/docker-compose.tls-gateway.yml down -v
+```
+
+The scenario generates new server/client leaf certificates under the same CA,
+sends SIGHUP to all four nodes, checks the presented server certificate serial
+changed on both clusters, verifies gateway calls in both directions with new
+client certificates, and restores the original leaf files afterwards.
+
 Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a cluster fault backend:
-route-port-only filtering, certificate rotation, cross-host WAN, and long soak.
+route-port-only filtering, CA-root rotation, cross-host WAN, process resource
+limit matrix, and long soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.

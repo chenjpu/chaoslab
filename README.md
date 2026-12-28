@@ -85,6 +85,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cluster-tls-leaf` | 10s | 1 | 5 | TLS hub 集群 + leafnode 桥接（需 4 个 `tls://` URL 与 `--cluster-ca`）：hub 客户端经 leafnode 调用 leaf 独有服务、leaf-only 客户端调用 hub 服务、`$SRV.PING` 经 TLS monitor 校验 |
 | `cluster-gateway` | 10s | 1 | 5 | 两个独立 NATS cluster 通过 gateway 互联（需至少 4 个 URL，前 2 个为 A 集群、后 2 个为 B 集群）：A 客户端经 gateway 调用 B 独有服务、B 客户端调用 A 服务、`$SRV.PING` 校验 |
 | `cluster-tls-gateway` | 10s | 1 | 5 | mTLS 双集群 gateway（需 4 个 `tls://` URL 与 `--cluster-ca`/`--cluster-cert`/`--cluster-key`）：无客户端证书与不受信任 CA 连接必须被拒；持证客户端经 TLS gateway 双向调用、`$SRV.PING` 校验 |
+| `cluster-cert-rotation` | 10s | 1 | 5 | TLS 叶证书轮换（需 4 个 `tls://` URL、`--cluster-ca`/`--cluster-cert`/`--cluster-key` 与 4 个容器名，且 `ca.key` 位于 CA 同目录）：生成新的 server/client 叶证书并 SIGHUP 重载节点，校验节点呈现新序列号、轮换后双向 gateway 调用与 micro 发现；结束恢复原证书 |
 | `cluster-gateway-faults` | 10s | 1 | 5 | gateway 双集群节点故障（需 4 个 URL 与匹配容器）：B1/B2 分担 `/gw/GwEcho` queue group，kill B1 后由 B2 接管、重启后恢复分担与 micro discovery |
 | `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder 与 tbf 带宽限制，验证跨节点调用延迟与恢复 |
 | `cluster-leaf-faults` | 10s | 1 | 5 | TLS leafnode 故障（需 4 个 `tls://` URL、`--cluster-ca`、匹配容器）：kill leaf 后 leaf-only 调用不可用而 hub 正常，重启后恢复 hub→leaf 路由与 micro 发现 |

@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-tls-gateway | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-tls-gateway | cluster-cert-rotation | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -118,6 +118,7 @@ func list() {
 	fmt.Println("  cluster-auth Docker cluster ACL/auth permissions and password reload validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-tls-leaf TLS Docker cluster + leafnode bridge validation; requires four --cluster-urls (3 hub + leaf) and --cluster-ca")
 	fmt.Println("  cluster-tls-gateway mTLS two-cluster gateway validation (client cert required, cross-gateway calls, micro discovery); requires four tls --cluster-urls, --cluster-ca, --cluster-cert, and --cluster-key")
+	fmt.Println("  cluster-cert-rotation TLS gateway leaf certificate rotation via SIGHUP and post-rotation calls; requires four tls --cluster-urls, --cluster-ca, --cluster-cert, --cluster-key, and ca.key next to --cluster-ca")
 	fmt.Println("  cluster-gateway two independent NATS clusters connected through gateways; requires at least four --cluster-urls (2 per cluster)")
 	fmt.Println("  cluster-gateway-faults gateway cluster node kill/restart failover; requires four --cluster-urls and matching --cluster-containers")
 	fmt.Println("  cluster-link-faults per-link netem delay/loss/reorder and bandwidth cap via network sidecars; requires --cluster-urls and --cluster-net-containers")
