@@ -65,6 +65,7 @@ type callPlan struct {
 	ExpectCancel          bool
 	CallbackVariant       string
 	ProtocolVariant       string
+	LimitsVariant         string
 	MethodOverride        *MethodDef
 	ServiceOverride       string
 }
@@ -169,6 +170,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 	}
 	if plan.ProtocolVariant != "" {
 		return r.invokeProtocolAdversarial(ctx, method, plan)
+	}
+	if plan.LimitsVariant != "" {
+		return r.invokeResourceLimits(ctx, method, plan)
 	}
 	if plan.OpeningVariant != "" {
 		return r.invokeOpeningCancel(ctx, method, plan)

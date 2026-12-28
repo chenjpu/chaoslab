@@ -322,9 +322,33 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **后果与复查条件**：新增 finding 必须先过分类与准入检查，hardening 不再计入 bug 成果；若后续发现新的运行时问题仍按 bug 正常开 finding/repro/修复 PR。分类定义或 `known-boundary` 清单变化时，同步 `docs/findings/README.md`、主 README 与受影响 finding 元数据。
 
+## ADR-CL-024 `resource-limits` 资源与选项矩阵定向场景（#18）
+
+**状态**：已采纳
+
+#18 的探针矩阵此前只存在于 `repro/optionmatrix`，需要固化为真实 NATS 进程与代理链路下的定向场景，并把「预期错误码 + 资源归零」从探针断言提升为运行期 oracle 与逐 variant 断言。新增 scenario `resource-limits`（level 同名），默认 `duration=10s`、`workers=2`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/resource_limits.go` 及 `resource_limits_{admission,budget,flow,codec}.go`，复用 `executeFlowScenario` 的 micro、metrics、资源快照与双 oracle；`callPlan.LimitsVariant` 进入 `invokeResourceLimits`。
+
+设计：
+- **逐调用隔离**：每次调用使用唯一服务子树（`limits.wNNcNNNNN/vNN`）与独立 NATS 服务端/客户端连接、`Mount` 与 `Transport`，避免并发 variant 共享 queue group 或把不同选项限制的请求混到同一挂载；服务端与客户端分别用 `NewStreamTracker` 包装 `r.metrics` 的 `server:limits`/`client:limits` side，并叠加 `observeHandler` 与逐调用 active handler 计数。每次调用后等待 handler 退出、两侧 `Live==0` 且 `Started==Ended`；不归零时覆盖为 `Internal` 错误使 strict/lenient 同时失败，并在 `events.jsonl` 写 `load/limits-check`（variant/错误码/回调计数/handler 计数/drain_error）。
+- **四组 34 个 variant**：
+  - 并发与准入：`server-concurrent-slot`（一元与帧式共用服务端槽、槽占用时拒绝、释放后可复用）、`client-concurrent-slot`（客户端槽由未关闭流占用、Close 后释放）、`unary-deadline-required`（仅拒绝无 deadline 一元调用且不占槽，帧式不受影响）。
+  - 字节预算：`server-read-max`/`server-stream-max`/`client-read-max`/`client-stream-max`/`client-send-max`/`server-send-max`（12 字节有效 proto 边界：恰好成功、+1 字节 `resource_exhausted`，被拒路径不运行 handler 或 handler `Send` 收到 `resource_exhausted`）、`header-max-request`/`header-max-response`（原始请求/响应 header 恰好等于预算成功、+6/+1 字节 `resource_exhausted`）、`compress-at-threshold`/`below-threshold-oversized`（203 字节请求达到 `WithCompressMinBytes` 时 gzip 压缩后按压缩尺寸通过 `WithSendMaxBytes`；阈值 +1 时未压缩按明文尺寸被本地拒绝）。
+  - 流控与计时：`window-one-credit`（窗口 1 下第二次 `Send` 等 credit，150ms 内不得返回）、`window-zero-burst`（窗口 0 + stream budget 下 32 条突发全部被接收）、`stream-max-exact`（`WithWindow(0)+WithStreamMaxBytes(8)` 两条 4 字节消息恰好成功）、`open-embedded-over-budget`（open 内嵌首消息 100 字节超过 stream budget 8，handler 前 `resource_exhausted: stream buffered`）、`client-send-stall`（120ms 客户端 stall 超时 `resource_exhausted` 后流仍可用）、`server-send-stall`（100ms 服务端 stall 超时后客户端先收到首条消息再收到 `resource_exhausted`）、`stream-idle-timeout`（150ms 仅 ping 流被回收为 `deadline_exceeded`，handler ctx 为 `context.Canceled`）、`keepalive-symmetric-ok`（对称 50/200ms keepalive 让 600ms 空闲流存活）、`keepalive-one-sided`（一侧禁用后在 250ms 超时以 `unavailable: server sent no frame` 结束）、`max-call-duration`（150ms 上限对忽略 ctx 的 handler 返回 `deadline_exceeded`，handler 返回前仍占槽，迟到 `Send` 失败，释放后调用恢复）。
+  - codec/压缩/元数据/帧预算：`codec-json`（服务端同时接受 proto/json、客户端 json 往返）、`compression-gzip`（双向 `WithCompressMinBytes(0)`，服务端 `RequestEncoding` 与客户端 `ResponseEncoding`/`SendStats`/`ReceiveStats` 均确认 gzip）、`unknown-request-encoding`（原始请求 `zstd` 得到 `unimplemented: unknown compression`，handler 不运行）、`bad-gzip-request`（标记 gzip 的坏正文得到 `internal: decompress`）、`metadata-passthrough`（多值、大小写规范化与非法 base64 的 `-Bin` 值双向原样透传）、`duplicate-header-canonicalization`（原始请求同时带 `Connect-Req-X-Dup` 与 `connect-req-x-dup` 得到 `internal: duplicate header`，handler 不运行）、`framed-response-header-budget`（2048 字节响应 metadata 在 300 字节头预算下 `resource_exhausted`）、`framed-trailer-unbounded`（500 字节 trailer 在 300 字节头预算下解码成功）、`framed-response-metadata-budget`（三个各 100 字节 `Connect-Res-*` headers 帧逐帧未超但累积超 300 字节，`resource_exhausted: response metadata`）、`unknown-response-encoding`（原始 bidi `ready` 声明 `zstd` 得到 `unimplemented: unknown response encoding`）、`compressed-identity-frame`（identity 编码的 `msg` 带 `Connect-Compressed: 1` 得到 `internal` 含 `Connect-Compressed`）。
+- **oracle 与 fixture**：每个 variant 用 `ExpectedCode`/`ExpectedErrorContains` 断言错误码与关键文案；成功 variant 继续走既有 digest/消息计数/响应 header 与 trailer 精确匹配；`internal/oracle/oracle_test.go` 新增 `TestResourceLimitsExpectedErrorAndZeroLiveFixture` 固定「预期矩阵错误 + Live=0 通过、错误码不符或残留流失败」判定。逐 variant 的 handler 退出、流配对与最终 `Live==0` 仍由现有 `handler-not-exited`/`stream-pairing`/`streams-not-drained` 与 `EvaluateResources` 兜底。
+- **已知边界（不计 finding）**：一元错误响应正文不受 `WithReadMaxBytes`/`WithStreamMaxBytes` 约束且错误正文不按压缩头解压（`protocol.md` §8；450 字节错误正文在 32 字节预算下完整解码，gzip 标记错误正文报 `malformed end stream`）；`-Bin` 元数据值不校验 base64 而原样透传（`protocol.md` §6.3 与 connect-go websocket 约定，调用方用 `connect.EncodeBinaryHeader` 预编码）；帧式 trailer 不受 `WithHeaderMaxBytes` 限制（`design.md` §12.3）；`WithHeaderMaxBytes` 计入整帧全部 header（含 ready/协议头，ready 帧约 155–192 字节，预算过小会先拒绝 ready）；open 内嵌首消息计入 `WithStreamMaxBytes`，超限在 handler 前拒绝。构造期选项校验（负值、`WithWindow(0)` 必须配 `WithStreamMaxBytes`、keepalive `timeout >= 2*interval` 等）仍由 `repro/optionmatrix` 探针覆盖，按分类规则归 `hardening` 不计入 bug。
+- **不修改被测库**：不改变线协议 v1、Go API 签名或选项默认值；`connectnats-go` 只读复用。
+
+**证据**（Go 1.28rc1，Windows；`bin/nats-server.exe` v2.15.4）：
+- `CHAOSLAB_REPRO=1 go test ./repro/optionmatrix -run 'TestProbe' -count=1 -timeout 180s` 通过（两批探针文件覆盖上述边界与构造期校验）。
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `resource-limits` 默认值与拒绝 `--faults`/`--frame-faults`。
+- 短跑 `resource-limits --seed 1 --duration 5s --workers 2 --services 5`：161 calls，34 个 variant 全部命中，`drain_errors=0`，handlers 148/148 active=0，late metrics `Live=0`，strict/lenient PASS；`go run -race` 同参数 158 calls PASS。
+- 默认参数：`--seed 1` 309 calls（34 个 variant 全部命中，各 8–12 次），handlers 282/282 active=0，`drain_errors=0`，strict/lenient PASS；`--seed 2` 307 calls PASS。
+- 开发期实跑暴露并修正的 harness 问题：`client-concurrent-slot` 主方法 spec 误用 unary 形状导致客户端槽在收到响应后释放（改为 server-stream 形状，无 deadline 的拒绝调用另建 unary side method）；`server-read-max` 与 `bad-gzip-request` 断言 handler 不运行有误（两者 handler 会启动后在 `Receive` 报错，移除该断言）；原始请求 reply subject 的 token 结构使所有调用共用 streamID `limits`，在当前 `server:limits` side 上并发触发 `stream-pairing` 误报（改为把唯一 procedure 压平为单 token 的 `_INBOX.lim.<token>.resp`/`.req`）。
+
 ## 已知限制
 
-- 当前实现单 NATS 实例与 13 种故障；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、客户端回调 panic、burst 负载与真实跨主机拓扑尚未实现。
+- 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

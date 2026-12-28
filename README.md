@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -66,6 +66,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cancel-loss` | 8s | 4 | 5 | 定向 cancel 丢弃/延迟：400ms keepalive 边界、客户端资源释放、终态错误码与同 Transport 控制调用 |
 | `callback-panic` | 10s | 2 | 5 | 定向用户 hook panic 矩阵：handler/codec/compressor/Metrics/logger/interceptor 的客户端与服务端 panic、清理与指标配对 |
 | `protocol-adversarial` | 10s | 2 | 8 | 定向协议对抗：重复 ready、ready 前 headers/msg、迟到 headers/元数据、序号缺口/重复/乱序/倒退、非法 credit、坏 end/trailer（CRLF/NUL）、缺/重 header、非法 codec/procedure/inbox、无 header 能力、503 no-responders、NATS status 混淆、`ErrMaxPayload` 控制帧降级 |
+| `resource-limits` | 10s | 2 | 5 | 定向资源与选项矩阵：并发槽/一元 deadline 准入、读写/发送/头/流字节预算、窗口/stream budget/send stall/idle/keepalive/max call duration、codec/压缩/元数据/帧头预算，共 34 个 variant，逐调用断言预期错误码与资源归零 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -121,6 +122,13 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - 能力与状态处理：`no-header-support` 在建立独立客户端时由代理把 `INFO` 的 `headers` 改为 `false`，`nats.go` 发布带 header 的请求返回 `ErrHeadersNotSupported`，调用应为 `unimplemented` + `does not support headers`；`status-confusion` 用脚本化对端在 `connect.rpc.scripted.Status` 回复同时带 `Status: 503`/`Description` 与 `Connect-Error-Code: invalid_argument` 的消息，客户端必须优先按 NATS 状态映射为 `unavailable` + `NATS status 503: No Responders`，不能被普通 Connect 错误混淆；`no-responders` 对无订阅的 `/noresponder/Missing` 发一元调用，验证 NATS 503 映射为 `unavailable` + `NATS status 503`。
 - 控制帧降级：`server-reject-downgrade` 把 client-stream `open` 的 `Connect-Procedure` 改为约 2.5 KiB 的不匹配 procedure；拒绝文案同时嵌入 procedure 与映射 subject，使 `end` 帧超过 4096 字节的 `max_payload`，服务端首次发布报 `ErrMaxPayload` 后以 code-only 载荷重试。调用记录断言 `invalid_argument` 且 `ExpectedErrorEmpty`（oracle 规则 `error-message-not-empty`）确认消息已被降级丢弃。
 - 帧级代理新增 `FrameMutate`（`SetHeaders`/`AppendHeaders`/`RemoveHeaders`/`ReplacePayload`，重写 HPUB/HMSG 头块与长度）、`PerStreamCount`（`Count` 按 stream token 独立计数）与 `SetHeaderlessInfo`，用于每次调用精确命中目标帧。该场景拒绝非空 `--faults` 与 `--frame-faults`；显式 `--services 5/6` 时缺少对应服务 procedure 的 variant 自动跳过，`no-responders`/`status-confusion`/`no-header-support` 仍运行。终止后迟到帧不可见性由现有 `late-frame` 场景与 connectnats 单元测试覆盖；不可表示 trailer 键名被丢弃但不影响响应的细节仍由 connectnats 单元测试覆盖，本场景覆盖对端可见的 CR/LF/NUL metadata 值拒绝。
+
+`resource-limits` 是定向场景：每次调用建立唯一服务子树（`limits.wNNcNNNNN/vNN`）与独立 NATS 连接/Mount/Transport，按四个矩阵组轮转 34 个 variant，并用独立的 `server:limits`/`client:limits` metrics side 与 `StreamTracker` 断言每次调用后 handler 退出、两侧 `Live==0` 且 `Started==Ended`。四个矩阵组：
+- 并发与准入：服务端 unary/framed 共享 `WithMaxConcurrentCalls(1)` 槽且释放后可复用、客户端槽由未关闭流占用并在 Close 后释放、`WithUnaryDeadlineRequired` 仅拒绝无 deadline 一元调用且不占槽。
+- 字节预算：`WithReadMaxBytes`/`WithStreamMaxBytes`/`WithSendMaxBytes` 的 12 字节有效 proto 边界（恰好成功、+1 字节 `resource_exhausted`）、请求/响应 `WithHeaderMaxBytes` 恰好命中预算与 +1/+6 字节拒绝、压缩阈值与 `WithSendMaxBytes` 组合（达到阈值时按压缩尺寸通过，阈值 +1 未压缩按明文尺寸拒绝）。
+- 流控与计时：`WithWindow(1)` 阻塞第二次 `Send` 直到 credit、`WithWindow(0)+WithStreamMaxBytes(1 MiB)` 32 条突发、`WithWindow(0)+WithStreamMaxBytes(8)` 恰好 8 字节通过、open 内嵌 100 字节首消息超过 stream budget 8 在 handler 前拒绝、客户端/服务端 `WithSendStallTimeout`、`WithStreamIdleTimeout` 回收仅 ping 流且 handler ctx 为 `context.Canceled`、对称 keepalive 保持空闲流、一侧禁用 keepalive 使能侧 `unavailable`、`WithMaxCallDuration` 对忽略 ctx 的 handler 到期后仍占槽直到返回且迟到 `Send` 失败。
+- codec/压缩/元数据/帧预算：JSON/proto 双 codec 往返、双向 gzip 压缩、未知请求/响应编码、坏 gzip 请求正文、多值/大小写/非法 base64 `-Bin` 元数据透传、原始重复大小写 header 拒绝、2048 字节响应 metadata 与三个 100 字节 headers 帧累积超 300 字节预算、500 字节 trailer 不受头预算限制、identity 编码 `msg` 携带 `Connect-Compressed: 1` 拒绝。
+每个 variant 使用 `ExpectedCode`/`ExpectedErrorContains` 校验预期错误码与关键文案；成功 variant 继续匹配 digest、消息计数与响应 header/trailer；不归零时覆盖为 `internal` 并写入 `events.jsonl` 的 `load/limits-check`。构造期选项非法值校验仍由 `repro/optionmatrix` 探针覆盖（归 `hardening`），不在该场景内作为 bug 统计。该场景拒绝非空 `--faults` 与 `--frame-faults`。
 
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
@@ -182,6 +190,17 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - [F-007](docs/findings/F-007-unary-error-response-header-lost.md)（**bug，中低**；**已修复**，`connectnats-go` PR #20 / `22c6d1c` / ADR-103）：一元 handler 在错误响应上设置的 `CallInfo.ResponseHeader` 已由服务端写入 `Connect-Res-*`，但客户端错误分支只解码 trailer，调用方读到空的 `ResponseHeader`；默认配置、文档化用法即可触发。最小复现位于 `repro/unaryerrormeta/repro_test.go` 的 `TestUnaryErrorResponseHeaderReachesClient`。
 - [F-008](docs/findings/F-008-empty-payload-skips-codec.md)（**bug，中低**；**已修复**，`connectnats-go` PR #21 / `83ad0ba` / ADR-104）：服务端一元/帧式 `Receive` 对零长度请求 payload 跳过 `codec.UnmarshalRead`，`Connect-Codec: json` 加空正文的异常请求进入 handler 得到零值消息甚至成功响应，而不是 `InvalidArgument`；帧式空 `msg` 帧同样。最小复现位于 `repro/emptyjson/repro_test.go` 的 `TestEmptyJSONRequestIsRejected`。
 - [F-009](docs/findings/F-009-unary-error-body-metadata-ignored.md)（**bug，中低**；**已修复**，`connectnats-go` PR #22 / `a921d0e` / ADR-105）：一元错误响应正文的 end-stream `metadata` trailer 被丢弃、正文解码错误被忽略；按 §7 在错误正文带 trailer 的对端调用方读到空 `ResponseTrailer`，非法 metadata 值被 header 状态掩盖而非 `InvalidArgument`。最小复现位于 `repro/unaryerrorbody/repro_test.go` 的 `TestUnaryErrorBodyMetadataReachesTrailer`。
+
+### 资源限制相关已知边界（known-boundary，不计 finding）
+
+以下行为已由 `repro/optionmatrix` 探针与/或 `resource-limits` 场景实跑确认，属于既有文档声明或既定契约取舍（详见 [ADR-CL-024](docs/decisions.md)），不重复登记为 finding：
+
+- **一元错误响应正文绕过大小预算与压缩校验**：带 `Connect-Error-Code` 的响应正文不按 `WithReadMaxBytes`/`WithStreamMaxBytes` 限制，也不因 `Connect-Compressed` 解压错误正文；450 字节纯 JSON 错误正文在 32 字节预算下完整解析，gzip 标记错误正文返回 `internal: malformed end stream`（`connectnats-go/docs/protocol.md` §8；探针 `TestProbeUnaryErrorBodyBudgets`）。
+- **`-Bin` 元数据值不做 base64 校验**：请求/响应 `Connect-Req-*`/`Connect-Res-*` 的 `-Bin` 值原样透传（请求 `X-Blob-Bin: %%%not-base64%%%` 与响应 `X-Blob-Bin: !!!not-base64!!!` 双向原样）；调用方需按 connect 约定用 `connect.EncodeBinaryHeader` 预编码（`protocol.md` §6.3；探针 `TestProbeMetadataMatrix`、场景 `metadata-passthrough`）。
+- **帧式 trailer 不受 `WithHeaderMaxBytes` 限制**：300 字节头预算下 500 字节 end-stream trailer 仍正常解码（`connectnats-go/docs/design.md` §12.3；场景 `framed-trailer-unbounded`）。
+- **`WithHeaderMaxBytes` 计入整帧全部 header**：包含 ready/协议头（ready 帧约 155–192 字节），预算过小（如 64/80）会先拒绝 ready；需预算 ≥300 才能覆盖握手并观察响应 metadata 超限（场景 `framed-response-header-budget`、`framed-response-metadata-budget`）。
+- **open 内嵌首消息计入 `WithStreamMaxBytes`**：首条消息随 open 帧到达时同样受 stream budget 约束，超限在 handler 启动前以 `resource_exhausted: stream buffered ...` 拒绝（`server_dispatch.go`；场景 `open-embedded-over-budget`）。
+- **构造期选项校验**：负值、`WithWindow(0)` 必须配 `WithStreamMaxBytes`、keepalive `timeout >= 2*interval` 等非法配置仅在构造期拒绝，归 `hardening`，不计入 bug 数；由 `repro/optionmatrix` 的 `TestProbeWindowAndReadBufferMatrix/option_validation` 覆盖。
 
 ## 与 trustlab 的分工
 
