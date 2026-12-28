@@ -521,9 +521,17 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**：Docker 3 hub + 1 leaf `nats:2.15.4` TLS 集群实跑 `cluster-tls-leaf --seed 1`：16 calls 全部 ok，3 项 cluster-check 通过（leaf_delta=8、leaf-client-to-hub、$SRV.PING），handlers 16/16，strict/lenient PASS；`--seed 2` 与 `go run -race` 均 16 calls PASS；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后 `docker compose -f deploy/docker/docker-compose.tls-leaf.yml down -v` 清理。
 
+## ADR-CL-037 双集群 gateway 场景（#26 续）
+
+**状态**：已采纳
+
+新增 `deploy/docker/docker-compose.gateway.yml` 与 `nats-{a1,a2,b1,b2}.conf`：两个独立 NATS cluster（A/B，各 2 节点，independent route name）通过 gateway（listen 7222）互联，宿主端口 `34222-34225`、a1 monitoring `38222`。新增 `cluster-gateway` 场景（要求至少 4 个 `--cluster-urls`：前两个 A 集群、后两个 B 集群；拒绝 faults/frame-faults 及其他 cluster 专属参数）。场景在 B1 挂载独有服务 `/gw/GwEcho`（side `server:gateway#g1`）：pinned A1 客户端调用 8 次经 gateway 到达 B1（`gw_delta==8`）；pinned B1 客户端调用 8 次 A 集群 primary service0（`primary_delta==8`）；验证 `$SRV.PING` 通过 gateway 连接的 monitor 正常应答。未修改 connectnats 线协议/API/默认值。
+
+**证据**：Docker 2×2 `nats:2.15.4` gateway 拓扑实跑 `cluster-gateway --seed 1`：16 calls 全部 ok，3 项 cluster-check 通过（gw_delta=8、primary_delta=8、$SRV.PING），handlers 16/16，strict/lenient PASS；`--seed 2` 与 `go run -race` 均 16 calls PASS；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后 `docker compose -f deploy/docker/docker-compose.gateway.yml down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景与 `cluster-tls-leaf` TLS 集群+leafnode 场景；仅 route 端口选择性过滤、定向单链路 netem、gateway、跨机 WAN 与长时 soak 尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
