@@ -73,7 +73,12 @@ go run ./cmd/chaos run --scenario cluster-reload --seed 1 \
   --cluster-configs deploy/docker/nats-1.conf,deploy/docker/nats-2.conf,deploy/docker/nats-3.conf
 ```
 
+`cluster-auth` uses the `limited` user in `nats-1.conf` (`no_auth_user:
+harness` keeps harness clients unauthenticated) to verify publish permissions
+and password rotation across SIGHUP reloads with the same `--cluster-configs`
+flags as `cluster-reload`.
+
 Still not wired into a cluster fault backend: route-port-only filtering,
-per-link netem, ACL/auth, TLS/leaf/gateway and long soak.
+per-link netem, TLS/leaf/gateway and long soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.

@@ -505,9 +505,17 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 3 节点）：`gofmt`、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`cluster-reload --seed 1` 4 calls（3 ok + 1 预期 max-payload 拒绝），3 项检查全部通过，1 个 `max-payload` 窗口，handlers 3/3，strict/lenient PASS、known-boundaries=0；`--seed 2` 与 `go run -race` 均 4 calls PASS；配置文件验证后恢复原内容，容器已 `docker compose down -v` 清理。
 
+## ADR-CL-035 `cluster-auth` ACL/认证动态重载场景（#25 续）
+
+**状态**：已采纳
+
+`deploy/docker/nats-1.conf` 增加 `no_auth_user: harness`（harness 连接不被认证阻断，保持数据面/代理测试不变）与 `limited` 用户（`secret1`，仅允许 publish `connect.rpc.svc01.>`、subscribe `_INBOX.>`）。新增 `cluster-auth` 场景（复用 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：验证初始 limited 权限允许 svc01、拒绝 svc02（nats 权限违规错误）；SIGHUP 重载把 publish 权限改为 svc02 后新连接允许 svc02、拒绝 svc01；再重载密码 `secret1 -> secret2` 后旧密码连接失败、新密码连接成功；恢复原始配置并重载后原密码/权限恢复且 harness 数据面调用仍成功。异常 defer 恢复原配置并重载。未修改 connectnats 线协议/API/默认值。
+
+**证据**：Docker 3 节点 `nats:2.15.4` 实跑 `cluster-auth --seed 1`：4 项检查全部通过（limited-user-permissions、reload-publish-permissions、reload-password-rotation、restore-original-auth），1 次数据面调用成功，handlers 1/1，strict/lenient PASS；`--seed 2` 与 `go run -race` 通过；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；配置文件恢复原内容，容器已清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景与 `cluster-reload` SIGHUP 配置重载场景；仅 route 端口选择性过滤、定向单链路 netem、ACL/auth、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景与 `cluster-auth` ACL/auth 动态重载场景；仅 route 端口选择性过滤、定向单链路 netem、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

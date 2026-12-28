@@ -46,6 +46,7 @@ const (
 	clusterFaultsScenario        = "cluster-faults"
 	clusterNetworkFaultsScenario = "cluster-network-faults"
 	clusterReloadScenario        = "cluster-reload"
+	clusterAuthScenario          = "cluster-auth"
 )
 
 // workloadProfile is the per-level payload and stream mix.
@@ -209,6 +210,13 @@ var profiles = map[string]workloadProfile{
 		streamMin:        1,
 		streamMax:        4,
 	},
+	model.LevelClusterAuth: {
+		name:             model.LevelClusterAuth,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        4,
+	},
 }
 
 // ResolveConfig fills profile defaults and validates values. The zero FaultSet
@@ -258,31 +266,34 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelClusterNetworkFaults
 	case clusterReloadScenario:
 		cfg.Level = model.LevelClusterReload
+	case clusterAuthScenario:
+		cfg.Level = model.LevelClusterAuth
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, replica-failover, reconnect-patterns, burst, compound-faults, cluster-smoke, cluster-faults, cluster-network-faults, or cluster-reload)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, replica-failover, reconnect-patterns, burst, compound-faults, cluster-smoke, cluster-faults, cluster-network-faults, cluster-reload, or cluster-auth)", cfg.Scenario)
 	}
-	isCluster := cfg.Scenario == clusterSmokeScenario || cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterNetworkFaultsScenario || cfg.Scenario == clusterReloadScenario
+	isCluster := cfg.Scenario == clusterSmokeScenario || cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterNetworkFaultsScenario || cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario
 	if isCluster && len(cfg.ClusterURLs) == 0 {
 		return cfg, fmt.Errorf("scenario %q requires --cluster-urls", cfg.Scenario)
 	}
 	if !isCluster && len(cfg.ClusterURLs) > 0 {
 		return cfg, fmt.Errorf("--cluster-urls is only supported by cluster scenarios")
 	}
-	usesContainers := cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterReloadScenario
+	usesContainers := cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario
 	if usesContainers && len(cfg.ClusterContainers) < 2 {
 		return cfg, fmt.Errorf("scenario %q requires at least two --cluster-containers entries", cfg.Scenario)
 	}
 	if !usesContainers && len(cfg.ClusterContainers) > 0 {
-		return cfg, fmt.Errorf("--cluster-containers is only supported by cluster-faults and cluster-reload")
+		return cfg, fmt.Errorf("--cluster-containers is only supported by cluster-faults, cluster-reload, and cluster-auth")
 	}
 	if usesContainers && len(cfg.ClusterContainers) != len(cfg.ClusterURLs) {
 		return cfg, fmt.Errorf("--cluster-containers and --cluster-urls must have the same length")
 	}
-	if cfg.Scenario == clusterReloadScenario && len(cfg.ClusterConfigs) != len(cfg.ClusterURLs) {
+	usesConfigs := cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario
+	if usesConfigs && len(cfg.ClusterConfigs) != len(cfg.ClusterURLs) {
 		return cfg, fmt.Errorf("--cluster-configs and --cluster-urls must have the same length")
 	}
-	if cfg.Scenario != clusterReloadScenario && len(cfg.ClusterConfigs) > 0 {
-		return cfg, fmt.Errorf("--cluster-configs is only supported by scenario %q", clusterReloadScenario)
+	if !usesConfigs && len(cfg.ClusterConfigs) > 0 {
+		return cfg, fmt.Errorf("--cluster-configs is only supported by cluster-reload and cluster-auth")
 	}
 	if cfg.Scenario == clusterNetworkFaultsScenario && len(cfg.ClusterNetContainers) < 2 {
 		return cfg, fmt.Errorf("scenario %q requires at least two --cluster-net-containers entries", cfg.Scenario)
@@ -305,7 +316,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth:
 			cfg.Duration = 10 * time.Second
 		case model.LevelCreditStall, model.LevelSlowConsumer, model.LevelCancelLoss:
 			cfg.Duration = 8 * time.Second
@@ -356,6 +367,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = clusterSmokeWorkers
 		case model.LevelClusterReload:
 			cfg.Workers = clusterSmokeWorkers
+		case model.LevelClusterAuth:
+			cfg.Workers = clusterSmokeWorkers
 		}
 	}
 	if cfg.Workers < 1 || cfg.Workers > 2048 {
@@ -383,6 +396,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Services = clusterSmokeServices
 		case model.LevelClusterReload:
 			cfg.Services = clusterSmokeServices
+		case model.LevelClusterAuth:
+			cfg.Services = clusterSmokeServices
 		case model.LevelSmoke, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
@@ -399,7 +414,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -418,7 +433,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 3 * time.Second
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth:
 			cfg.Settle = 1 * time.Second
 		}
 	}
@@ -440,7 +455,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns, model.LevelBurst, model.LevelCompoundFaults, model.LevelClusterSmoke, model.LevelClusterFaults, model.LevelClusterNetworkFaults, model.LevelClusterReload, model.LevelClusterAuth:
 			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
@@ -449,7 +464,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	switch cfg.Scenario {
 	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario,
 		restartOpeningScenario, cancelLossScenario, callbackPanicScenario, protocolAdversarialScenario,
-		resourceLimitsScenario, replicaFailoverScenario, reconnectPatternsScenario, burstScenario, compoundFaultsScenario, clusterSmokeScenario, clusterFaultsScenario, clusterNetworkFaultsScenario, clusterReloadScenario:
+		resourceLimitsScenario, replicaFailoverScenario, reconnectPatternsScenario, burstScenario, compoundFaultsScenario, clusterSmokeScenario, clusterFaultsScenario, clusterNetworkFaultsScenario, clusterReloadScenario, clusterAuthScenario:
 		if len(cfg.FaultSet) > 0 {
 			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
 		}
