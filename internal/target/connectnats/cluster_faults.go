@@ -29,8 +29,25 @@ func (r *Runner) executeClusterFaults(ctx context.Context) error {
 		"baseline-cross-node-distribution",
 		"replica-node-kill",
 		"replica-node-graceful-stop",
+		"replica-node-lame-duck",
 		"primary-node-stop-failover",
 	}, r.runClusterFaultsLoad)
+}
+
+func (r *Runner) dockerContainerLogs(container string) (string, error) {
+	out, err := exec.Command("docker", "logs", container).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("docker logs %s: %w: %s", container, err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func (r *Runner) dockerContainerSignal(container, signal string) error {
+	out, err := exec.Command("docker", "kill", "--signal="+signal, container).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("docker kill --signal=%s %s: %w: %s", signal, container, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func (r *Runner) dockerContainerAction(container, action string) error {
@@ -185,7 +202,43 @@ func (r *Runner) runClusterFaultsLoad(ctx context.Context) error {
 		"replica mount rejoins queue group after graceful stop restart", ok, detail)
 	r.recordReconnectFault("fault-cluster-stop-"+replicaContainer, "nats-stop", "cluster:"+replicaContainer, start, time.Now().UTC())
 
-	// 3. Gracefully stop the primary node: non-replicated calls must be
+	// 3. Lame-duck the replica node with SIGUSR2: the server must log lame-duck
+	//    entry and stop, the primary keeps serving, and restarting rejoins the
+	//    queue group.
+	start = time.Now().UTC()
+	if err := r.dockerContainerSignal(replicaContainer, "USR2"); err != nil {
+		return err
+	}
+	if err := r.waitContainerRunning(replicaContainer, false, 10*time.Second); err != nil {
+		return err
+	}
+	logs, err := r.dockerContainerLogs(replicaContainer)
+	if err != nil {
+		return err
+	}
+	lameLogOK := strings.Contains(logs, "Entering lame duck mode")
+	lameReplicaOK, lameReplicaDetail := r.clusterFaultUnaryCalls(3, "lame-replica-primary", replicatedIdx, 8, "")
+	lameNonOK, lameNonDetail := r.clusterFaultUnaryCalls(3, "lame-non-primary", nonIdx, 2, "")
+	r.clusterCheck(3, replicatedToken, "replica-node-lame-duck",
+		"lame-duck signal logs entry and primary serves while replica exits",
+		lameLogOK && lameReplicaOK && lameNonOK,
+		fmt.Sprintf("log_ok=%t %s%s", lameLogOK, lameReplicaDetail, lameNonDetail))
+	if err := r.dockerContainerAction(replicaContainer, "start"); err != nil {
+		return err
+	}
+	if err := r.waitContainerRunning(replicaContainer, true, 10*time.Second); err != nil {
+		return err
+	}
+	if err := r.waitConnected(10 * time.Second); err != nil {
+		return err
+	}
+	time.Sleep(200 * time.Millisecond)
+	ok, detail = r.clusterFaultDistribution(3, "after-lame-duck-restart", replicatedIdx, primarySide, replicaSide)
+	r.clusterCheck(3, replicatedToken, "replica-node-lame-duck-recovery",
+		"replica mount rejoins queue group after lame-duck restart", ok, detail)
+	r.recordReconnectFault("fault-cluster-lame-duck-"+replicaContainer, "nats-stop", "cluster:"+replicaContainer, start, time.Now().UTC())
+
+	// 4. Gracefully stop the primary node: non-replicated calls must be
 	//    unavailable, replicated calls must fail over to the replica node, and
 	//    restarting the primary must restore routing and micro discovery.
 	start = time.Now().UTC()
@@ -195,9 +248,9 @@ func (r *Runner) runClusterFaultsLoad(ctx context.Context) error {
 	if err := r.waitContainerRunning(primaryContainer, false, 10*time.Second); err != nil {
 		return err
 	}
-	downReplicaOK, downReplicaDetail := r.clusterFaultUnaryCalls(3, "down-replica", replicatedIdx, 8, "")
-	downNonOK, downNonDetail := r.clusterFaultUnaryCalls(3, "down-non", nonIdx, 3, "unavailable")
-	r.clusterCheck(3, replicatedToken, "primary-node-down-failover",
+	downReplicaOK, downReplicaDetail := r.clusterFaultUnaryCalls(4, "down-replica", replicatedIdx, 8, "")
+	downNonOK, downNonDetail := r.clusterFaultUnaryCalls(4, "down-non", nonIdx, 3, "unavailable")
+	r.clusterCheck(4, replicatedToken, "primary-node-down-failover",
 		"replicated calls fail over to replica while primary node is stopped",
 		downReplicaOK && downNonOK, downReplicaDetail+downNonDetail)
 	if err := r.dockerContainerAction(primaryContainer, "start"); err != nil {
@@ -210,9 +263,9 @@ func (r *Runner) runClusterFaultsLoad(ctx context.Context) error {
 		return err
 	}
 	time.Sleep(200 * time.Millisecond)
-	upOK, upDetail := r.clusterFaultUnaryCalls(3, "up-non", nonIdx, 3, "")
-	ok, detail = r.clusterFaultDistribution(3, "after-primary-restart", replicatedIdx, primarySide, replicaSide)
-	r.clusterCheck(3, replicatedToken, "primary-node-stop-recovery",
+	upOK, upDetail := r.clusterFaultUnaryCalls(4, "up-non", nonIdx, 3, "")
+	ok, detail = r.clusterFaultDistribution(4, "after-primary-restart", replicatedIdx, primarySide, replicaSide)
+	r.clusterCheck(4, replicatedToken, "primary-node-stop-recovery",
 		"primary node restart restores routing and cross-node queue group",
 		upOK && ok, upDetail+detail)
 	r.recordReconnectFault("fault-cluster-stop-"+primaryContainer, "nats-stop", "cluster:"+primaryContainer, start, time.Now().UTC())

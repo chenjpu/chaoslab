@@ -37,11 +37,13 @@ go run ./cmd/chaos run --scenario cluster-faults --seed 1 \
   --cluster-containers chaoslab-nats-1,chaoslab-nats-2,chaoslab-nats-3
 ```
 
-It kills and gracefully stops the replica container (primary keeps serving,
-then replica rejoins the queue group after restart), then gracefully stops the
-primary container (non-replicated calls become `unavailable`, replicated calls
-fail over to the replica, restart restores routing and micro discovery). Each
-down/restart period is recorded as an `nats-kill`/`nats-stop` fault window.
+It kills, gracefully stops, and lame-ducks (SIGUSR2; node-2 config uses a
+500ms grace period and 30s duration) the replica container (primary keeps
+serving, then replica rejoins the queue group after restart), then gracefully
+stops the primary container (non-replicated calls become `unavailable`,
+replicated calls fail over to the replica, restart restores routing and micro
+discovery). Each down/restart period is recorded as an `nats-kill`/`nats-stop`
+fault window.
 
 The compose file also starts `chaoslab-net-1/2/3` (`nicolaka/netshoot:v0.13`)
 sidecars that share each NATS node's network namespace and provide `tc` for
