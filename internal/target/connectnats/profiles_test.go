@@ -95,6 +95,7 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{name: "resource-limits", workers: 2, services: 5, duration: 10 * time.Second},
 		{name: "replica-failover", workers: 1, services: 5, duration: 10 * time.Second},
 		{name: "reconnect-patterns", workers: 1, services: 5, duration: 10 * time.Second},
+		{name: "burst", workers: 2, services: 5, duration: 10 * time.Second},
 	} {
 		cfg, err = ResolveConfig(model.Config{Scenario: tc.name, Seed: 1})
 		if err != nil {
@@ -113,7 +114,6 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		name string
 		cfg  model.Config
 	}{
-		{"burst reserved", model.Config{Scenario: "burst"}},
 		{"unknown scenario", model.Config{Scenario: "nope"}},
 		{"short duration", model.Config{Scenario: "smoke", Duration: time.Second}},
 		{"short drain window", model.Config{Scenario: "smoke", DrainWindow: 10 * time.Millisecond}},
@@ -143,6 +143,8 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"replica-failover extra frame faults", model.Config{Scenario: "replica-failover", FrameFaults: []string{"action=drop"}}},
 		{"reconnect-patterns extra faults", model.Config{Scenario: "reconnect-patterns", FaultSet: []string{"proxy-delay"}}},
 		{"reconnect-patterns extra frame faults", model.Config{Scenario: "reconnect-patterns", FrameFaults: []string{"action=drop"}}},
+		{"burst extra faults", model.Config{Scenario: "burst", FaultSet: []string{"proxy-delay"}}},
+		{"burst extra frame faults", model.Config{Scenario: "burst", FrameFaults: []string{"action=drop"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

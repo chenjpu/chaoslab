@@ -384,6 +384,23 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `--seed 1`：45 calls（40 ok + 5 错误，含长断网挂起/关闭 Transport/端点 failover 挂起与 churn 调用），19 项内部断言 0 失败，5 个合成故障窗口（proxy-cut 700ms、proxy-cut 91ms、proxy-flap 1509ms、client-restart/client-shutdown），handlers 43/43，strict/lenient PASS、known-boundaries=0；`--seed 2`：45 calls PASS。
 - `go run -race --seed 1`：63 calls（57 ok + 6 错误），19 项断言 0 失败，handlers 60/60，strict/lenient PASS；风暴期间调用条数随调度波动，属预期。
 
+## ADR-CL-027 `burst` 负载形状矩阵定向场景（#23）
+
+**状态**：已采纳
+
+#23 需要把原先“保留”的 `burst` 场景实现为确定性的负载形状矩阵，覆盖零消息流、payload 0/1 字节与 1 MiB 边界、长 server/client/bidi 流以及多形状并发混合负载，同时保持成功摘要、metadata、handler 退出与资源归零断言。新增 scenario `burst`（level `model.LevelBurst`），默认 `duration=10s`、`workers=2`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/burst.go`，复用 `executeFlowScenario` 的 initial/final micro checks、metrics 与资源快照。场景固定执行 2 轮，每轮顺序验证 9 个形状用例并在同一共享客户端上并发发起 6 个混合用例（总计每轮 15 calls、每轮 30 calls）：
+
+- **零消息流**：server-stream `Count(0)`、client-stream 0 条请求（仍返回 1 条空聚合响应）、bidi 0 条请求（`CloseSend` 后 EOF），期望消息数/发送数与空摘要由 oracle 校验。
+- **payload 边界**：unary 空 payload（0 字节）、1 字节、1 MiB（经 NATS 基线 `max_payload: 8 MiB`），回显摘要精确匹配。
+- **长流**：server-stream 512 条、client-stream 256 条（每条 0–16 字节聚合响应）、bidi 128 条（交错回显），在默认窗口下依赖 credit 循环完成。
+- **混合并发**：并发执行小 unary、1 MiB unary、128 条 server-stream、64 条 client-stream、64 条 bidi 与 replicated service unary，验证共享客户端上的多形状并发不串流、不破坏摘要与响应 metadata；每轮把结果写入 `load/burst-check`，失败时合成非 OK `MicroCheck`（oracle `micro-check` 失败）。
+
+**边界**：发送阻塞、慢读队列溢出与流控恢复仍由 `credit-stall`、`slow-consumer` 与 `resource-limits` 覆盖，`burst` 不重复实现这些故障注入；`burst` 的混合并发负载可作为 #17 重叠/复合故障调度的基础，但本切片尚未实现重叠故障计划器。构造期选项校验与非法配置仍不在本场景内统计。
+
+**证据**（Go 1.28rc1，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `burst` 默认值、`burst` 不再被拒绝，以及拒绝 `--faults`/`--frame-faults`。
+- `--seed 1`：30 calls 全部 `ok`，2 轮 `burst-check` 均 ok，handlers 30/30 active=0，late metrics `Live=0`，strict/lenient PASS；`--seed 2`：30 calls PASS；`go run -race`：30 calls PASS（无 data race）。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。

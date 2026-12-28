@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -60,8 +60,8 @@ Faults:
 
 Targeted scenarios opening-cancel, late-frame, credit-stall, slow-consumer,
 restart-opening, cancel-loss, callback-panic, protocol-adversarial,
-resource-limits, replica-failover, and reconnect-patterns manage their own
-faults and reject --faults / --frame-faults overrides.
+resource-limits, replica-failover, reconnect-patterns, and burst manage their
+own faults and reject --faults / --frame-faults overrides.
 
 A missing bin/nats-server(.exe) is an error; set CHAOS_NATS_SERVER to use another binary.
 `
@@ -102,7 +102,7 @@ func list() {
 	fmt.Println("  resource-limits targeted concurrency, byte-budget, flow-control/timing, codec/compression/metadata option matrix; default 10s, 2 workers, 5 services")
 	fmt.Println("  replica-failover targeted multi-mount queue-group distribution, primary Shutdown replica takeover, remount generation routing, and micro PING/INFO/STATS consistency; default 10s, 1 worker, 5 services")
 	fmt.Println("  reconnect-patterns targeted long outage past MaxReconnects, multi-endpoint failover, reconnect storm with transport churn and queue-group membership change; default 10s, 1 worker, 5 services")
-	fmt.Println("  burst   reserved (not implemented in this slice)")
+	fmt.Println("  burst   targeted workload shape matrix: zero-message streams, payload 0/1/1MiB boundaries, long server/client/bidi streams, and mixed concurrent calls; default 10s, 2 workers, 5 services")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
