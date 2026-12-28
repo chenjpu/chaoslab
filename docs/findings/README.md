@@ -54,3 +54,16 @@
 - `发现方式`、`影响版本`、`规范/契约依据`
 
 正文沿用现有 finding 结构：现象与触发条件、根因路径、最小复现（含修复前实际输出）、修复要点、验证、后续建议。新增或修改 finding 时同步更新本页「当前登记」与主 `README.md` 的 finding 列表。
+
+## 已确认的 known-boundary（不计入登记表）
+
+以下 `#18` 资源限制相关行为已由探针与 `resource-limits` 场景实跑确认，属于既有文档声明或契约取舍，不分配 `F-NNN`、不计入 bug 数，也不写入上方登记表：
+
+- 一元错误响应正文不受 `WithReadMaxBytes`/`WithStreamMaxBytes` 约束且不按压缩头解压（`connectnats-go/docs/protocol.md` §8）。
+- `-Bin` 元数据值不校验 base64，双向原样透传（`protocol.md` §6.3 与 connect-go websocket 约定）。
+- 帧式 trailer 不受 `WithHeaderMaxBytes` 限制（`connectnats-go/docs/design.md` §12.3）。
+- `WithHeaderMaxBytes` 计入整帧全部 header（含 ready/协议头），预算过小时先拒绝 ready。
+- open 内嵌首消息计入 `WithStreamMaxBytes`，超限在 handler 前被拒绝（`server_dispatch.go`）。
+- 构造期选项校验（负值、`WithWindow(0)` 需 `WithStreamMaxBytes`、keepalive `timeout >= 2*interval` 等）归 `hardening`，由 `repro/optionmatrix` 覆盖。
+
+详细说明与运行证据见主 `README.md`「资源限制相关已知边界」与 `docs/decisions.md` ADR-CL-024。
