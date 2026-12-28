@@ -401,10 +401,29 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `burst` 默认值、`burst` 不再被拒绝，以及拒绝 `--faults`/`--frame-faults`。
 - `--seed 1`：30 calls 全部 `ok`，2 轮 `burst-check` 均 ok，handlers 30/30 active=0，late metrics `Live=0`，strict/lenient PASS；`--seed 2`：30 calls PASS；`go run -race`：30 calls PASS（无 data race）。
 
+## ADR-CL-028 `compound-faults` 重叠/复合故障调度与重叠关系记录（#17）
+
+**状态**：已采纳
+
+#17 需要让故障窗口真正重叠/并发，并让 oracle 按重叠窗口的允许码并集判定，同时在 `faults.jsonl`/`events.jsonl` 暴露重叠关系，且验证恢复与资源归零。新增 scenario `compound-faults`（level 同名），默认 `duration=10s`、`workers=2`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/compound_faults.go`。固定 2 轮，每轮依次运行 3 个确定性重叠 profile（相对偏移固定、同输入可重放；worker 的调用序列由 seed 决定），每个 profile 并发启动两个 `r.runFault` 窗口：
+
+- `proxy-delay + client-cancel`：`proxy-delay` 在 0ms 开始持续 700ms，`client-cancel` 在 150ms 开始持续 700ms（重叠约 550ms），覆盖“延迟 + 取消/超时”复合故障；oracle 按两个窗口允许码并集（`deadline_exceeded`/`unavailable`/`canceled`）。
+- `proxy-flap + service-shutdown`：`proxy-flap` 0ms/800ms，`service-shutdown` 150ms/800ms（重叠约 650ms），覆盖连接抖动期间主 mount `Shutdown` 与窗口结束后 `Mount` 恢复；允许码并集包含 `unavailable`/`deadline_exceeded`/`data_loss`/`canceled`。
+- `proxy-bandwidth + client-restart`：`proxy-bandwidth` 0ms/800ms，`client-restart` 200ms/800ms（重叠约 600ms），覆盖限速下重建客户端 Transport 并 `Close` 旧 Transport；允许码并集包含 `deadline_exceeded`/`unavailable`/`canceled`。
+
+调度与记录：
+- **并发窗口**：`runFault` 仍负责 `recordFault`/`beginFault`/`endFault`/事件；scenario 用 goroutine + `sleepUntil(start+offset)` 并发启动各窗口，等全部窗口结束与 `r.cfg.Settle` 后停止 worker。`model.FaultWindow` 新增 `OverlapWith []string`（`json:"overlap_with,omitempty"`）；`recordFault` 在追加前检查与已记录完成窗口的区间相交并记录对方 ID（排序），写入 `faults.jsonl` 并在 `events.jsonl` 追加 `load/fault-overlap` 完成事件；`runFault` 的 `fault-begin` 事件新增 `active_faults`，开始时有活动故障还追加一条 `load/fault-overlap` 起始事件。场景结束时写 `load/fault-overlaps` 汇总记录的重叠图。
+- **oracle**：复用既有 `overlappingFaults`/`allowedStrict`/`allowedLenient` 逻辑，按调用与每个窗口的时间相交计算并集；场景每轮每个 profile 断言新增至少一个带 `OverlapWith` 的窗口且恢复调用（unary/server-stream/replicated unary）全部成功，失败合成非 OK `MicroCheck`（`micro-check` 在 strict/lenient 同时失败）。
+- **可重复时序与边界**：复合场景使用固定相对偏移（0/150/200ms）与固定窗口时长，不依赖调度顺序生成时间；通用 `light`/`heavy` 的 `--faults` 顺序调度仍保持原顺序语义，不自动改为重叠。`nats-kill + max-payload` 这类同时拥有单个 `nats-server` 进程重启权的组合未纳入：两个 `applyFault` 会并发重启同一进程，属于当前单进程 harness 的已知不兼容边界，未声称已验证。重叠代理故障仅包含不互相覆盖代理全局状态的组合（delay/flap/bandwidth 与 cancel/shutdown/client-restart）。不修改被测库线协议/API/默认值。
+
+**证据**（Go 1.28rc1，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `compound-faults` 默认值与拒绝 `--faults`/`--frame-faults`。
+- `--seed 1`：1998 calls（1402 ok + 596 错误，全部落在重叠窗口允许码内），12 个故障窗口（6 个 profile 实例，每个第二个窗口记录 `overlap_with` 第一个窗口），6 项 `compound-check` 全部通过，handlers 1708/1708，strict/lenient PASS、known-boundaries=0；`--seed 2`：1803 calls PASS；`go run -race --seed 1`：1809 calls PASS（无 data race）。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。
-- `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms，planning 不支持跨故障重叠。
+- `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
 - 同 seed 确定性覆盖拓扑、负载分布、payload 与抖动序列，但不保证 goroutine 调度和真实时间的逐次一致。
