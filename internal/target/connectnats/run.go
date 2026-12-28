@@ -193,6 +193,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == reconnectPatternsScenario {
 		return r.executeReconnectPatterns(ctx)
 	}
+	if r.cfg.Scenario == burstScenario {
+		return r.executeBurst(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

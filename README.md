@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -69,7 +69,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `resource-limits` | 10s | 2 | 5 | 定向资源与选项矩阵：并发槽/一元 deadline 准入、读写/发送/头/流字节预算、窗口/stream budget/send stall/idle/keepalive/max call duration、codec/压缩/元数据/帧头预算，共 34 个 variant，逐调用断言预期错误码与资源归零 |
 | `replica-failover` | 10s | 1 | 5 | 定向多 mount / queue group / replica failover / micro 一致性：双 mount 分布、主 mount `Shutdown` 后 replica 接管、remount 新 generation 路由与 `$SRV.PING/INFO/STATS` 对账（固定 3 轮） |
 | `reconnect-patterns` | 10s | 1 | 5 | 定向重连与断网模式：超过 `MaxReconnects` 的长断网与挂起调用、双 loopback endpoint failover、重连风暴 + replica 成员变化、`Transport.Close`/`Shutdown` churn 与恢复 |
-| `burst` | — | — | — | 保留，尚未实现 |
+| `burst` | 10s | 2 | 5 | 定向负载形状矩阵（固定 2 轮）：零消息 server/client/bidi 流、unary 0/1 字节与 1 MiB payload、512/256/128 条长流、6 形状并发混合 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
@@ -140,7 +140,9 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - 重连风暴与 Transport churn：先 `Shutdown` replica mount 改变 queue-group 成员，再对主代理执行 6 轮 50ms cut / 60ms restore，期间并发混合 unary 与 server-stream 调用；恢复后等待全部连接重连、重新 `Mount` replica（新 generation），断言共享 Transport 与 mount 恢复、replicated service 重新由双方分担；随后用挂起 `Slow` 调用验证 `Transport.Close` 与 `Transport.Shutdown` 中止在途调用并归零资源，新建 Transport 恢复成功。
 边界：`MaxReconnects` 耗尽后 `nats.Conn` 永久关闭，connectnats 不自动重建 Transport；core NATS 不重传，挂起请求不会重放（at-most-once），调用方需新建连接/Transport；风暴期间成功/失败调用条数随调度波动，属预期。该场景拒绝非空 `--faults`/`--frame-faults`，详见 [ADR-CL-026](docs/decisions.md)。
 
-尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
+`burst` 是定向场景：固定执行 2 轮负载形状矩阵，每轮顺序覆盖零消息 server/client/bidi 流、unary 空/1 字节/1 MiB payload、server 512 条/client 256 条/bidi 128 条长流，然后并发执行小 unary、1 MiB unary、128 条 server-stream、64 条 client-stream、64 条 bidi 与 replicated service unary 的混合批次。所有调用必须成功并通过摘要、消息计数、响应 header/trailer 校验；每轮写入 `load/burst-check`，失败时合成 `MicroCheck` 使 strict/lenient 同时失败，最终仍检查 handler 退出与 `Live=0`。慢读/send-stall/队列溢出仍由 `credit-stall`、`slow-consumer`、`resource-limits` 覆盖，`burst` 不重复注入故障；混合并发负载可作为 #17 重叠故障调度的基础，但重叠故障计划器尚未实现。该场景拒绝非空 `--faults`/`--frame-faults`，详见 [ADR-CL-027](docs/decisions.md)。
+
+尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、重叠/复合故障调度器，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
 ## Oracle 双判定
 
