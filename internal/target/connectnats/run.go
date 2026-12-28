@@ -190,6 +190,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == replicaFailoverScenario {
 		return r.executeReplicaFailover(ctx)
 	}
+	if r.cfg.Scenario == reconnectPatternsScenario {
+		return r.executeReconnectPatterns(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

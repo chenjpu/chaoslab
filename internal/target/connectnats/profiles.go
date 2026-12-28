@@ -40,6 +40,7 @@ const (
 	protocolAdversarialScenario = "protocol-adversarial"
 	resourceLimitsScenario      = "resource-limits"
 	replicaFailoverScenario     = "replica-failover"
+	reconnectPatternsScenario   = "reconnect-patterns"
 )
 
 // workloadProfile is the per-level payload and stream mix.
@@ -154,6 +155,13 @@ var profiles = map[string]workloadProfile{
 		streamMin:        1,
 		streamMax:        2,
 	},
+	model.LevelReconnectPatterns: {
+		name:             model.LevelReconnectPatterns,
+		smallUnaryMax:    1024,
+		streamPayloadMax: 1024,
+		streamMin:        1,
+		streamMax:        2,
+	},
 }
 
 // ResolveConfig fills profile defaults and validates values. The zero FaultSet
@@ -189,10 +197,12 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		cfg.Level = model.LevelResourceLimits
 	case replicaFailoverScenario:
 		cfg.Level = model.LevelReplicaFailover
+	case reconnectPatternsScenario:
+		cfg.Level = model.LevelReconnectPatterns
 	case burstReserved:
 		return cfg, fmt.Errorf("scenario %q is reserved and not implemented in this slice", cfg.Scenario)
 	default:
-		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, or replica-failover)", cfg.Scenario)
+		return cfg, fmt.Errorf("unknown scenario %q (want smoke, light, heavy, opening-cancel, late-frame, credit-stall, slow-consumer, restart-opening, cancel-loss, callback-panic, protocol-adversarial, resource-limits, replica-failover, or reconnect-patterns)", cfg.Scenario)
 	}
 	if _, ok := profiles[cfg.Level]; !ok {
 		return cfg, fmt.Errorf("unsupported level %q", cfg.Level)
@@ -206,7 +216,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Duration = 60 * time.Second
 		case model.LevelHeavy:
 			cfg.Duration = 5 * time.Minute
-		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover:
+		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelRestartOpening, model.LevelCallbackPanic, model.LevelProtocolAdversarial, model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns:
 			cfg.Duration = 10 * time.Second
 		case model.LevelCreditStall, model.LevelSlowConsumer, model.LevelCancelLoss:
 			cfg.Duration = 8 * time.Second
@@ -243,6 +253,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Workers = resourceLimitsWorkers
 		case model.LevelReplicaFailover:
 			cfg.Workers = replicaFailoverWorkers
+		case model.LevelReconnectPatterns:
+			cfg.Workers = reconnectPatternsWorkers
 		}
 	}
 	if cfg.Workers < 1 || cfg.Workers > 2048 {
@@ -256,6 +268,8 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Services = resourceLimitsServices
 		case model.LevelReplicaFailover:
 			cfg.Services = replicaFailoverServices
+		case model.LevelReconnectPatterns:
+			cfg.Services = reconnectPatternsServices
 		case model.LevelSmoke, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic:
@@ -272,7 +286,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 		case model.LevelSmoke, model.LevelLight, model.LevelOpeningCancel, model.LevelLateFrame,
 			model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns:
 			cfg.CallTimeout = 8 * time.Second
 		case model.LevelHeavy:
 			cfg.CallTimeout = 30 * time.Second
@@ -291,7 +305,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.Settle = 3 * time.Second
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns:
 			cfg.Settle = 1 * time.Second
 		}
 	}
@@ -313,7 +327,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 			cfg.FaultSet = []string{"proxy-delay", "service-shutdown"}
 		case model.LevelOpeningCancel, model.LevelLateFrame, model.LevelCreditStall, model.LevelSlowConsumer,
 			model.LevelRestartOpening, model.LevelCancelLoss, model.LevelCallbackPanic, model.LevelProtocolAdversarial,
-			model.LevelResourceLimits, model.LevelReplicaFailover:
+			model.LevelResourceLimits, model.LevelReplicaFailover, model.LevelReconnectPatterns:
 			cfg.FaultSet = []string{}
 		default:
 			cfg.FaultSet = append([]string(nil), model.FaultSetAll...)
@@ -322,7 +336,7 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	switch cfg.Scenario {
 	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario,
 		restartOpeningScenario, cancelLossScenario, callbackPanicScenario, protocolAdversarialScenario,
-		resourceLimitsScenario, replicaFailoverScenario:
+		resourceLimitsScenario, replicaFailoverScenario, reconnectPatternsScenario:
 		if len(cfg.FaultSet) > 0 {
 			return cfg, fmt.Errorf("scenario %q manages its own fault injection; omit --faults or pass none", cfg.Scenario)
 		}

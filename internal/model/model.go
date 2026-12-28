@@ -45,6 +45,9 @@ const (
 	// LevelReplicaFailover is the targeted multi-mount, queue-group, replica
 	// failover, and micro discovery consistency profile.
 	LevelReplicaFailover = "replica-failover"
+	// LevelReconnectPatterns is the targeted long-outage, endpoint-failover,
+	// reconnect-storm, and transport-churn profile.
+	LevelReconnectPatterns = "reconnect-patterns"
 )
 
 // Call outcomes recorded in the ledger.

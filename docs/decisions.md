@@ -367,6 +367,23 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...` 通过；`profiles_test.go` 覆盖 `replica-failover` 默认值与拒绝 `--faults`/`--frame-faults`。
 - `go run ./cmd/chaos run --scenario replica-failover --seed 1`：213 calls（204 ok + 9 预期 `unavailable`），handlers 204/204 active=0，28 项 `load` 断言全部通过，最终 micro checks 53 项（initial/final PING/INFO/STATS）0 失败，strict/lenient PASS、known-boundaries=0；`--seed 2`：213 calls PASS；`go run -race` 同参数 213 calls PASS。
 
+## ADR-CL-026 `reconnect-patterns` 长断网、多 endpoint、重连风暴与 Transport churn 定向场景（#22）
+
+**状态**：已采纳
+
+#22 需要覆盖 `nats.go` 重连边界、代理故障恢复与连接/传输生命周期：长断网超过 `MaxReconnects`、多 endpoint failover、重连风暴下的挂起调用归属、订阅重建与 queue-group 成员变化、Transport/Client churn，并为 #17 重叠故障调度沉淀可复用的合成 `FaultWindow` 记录方式。新增 scenario `reconnect-patterns`（level 同名），默认 `duration=10s`、`workers=1`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`；实现位于 `internal/target/connectnats/reconnect_patterns.go`，`callPlan` 增加仅 harness 内部使用的 `ClientOverride`，使挂起调用、closed transport 调用与 churn 调用都能进入同一调用账本并由双 oracle 判定。场景把每段故障窗口写入 `r.recordFault`（kind 为 `proxy-cut`/`proxy-flap`/`client-restart`/`client-shutdown`，展开到 `faults.jsonl` 与 oracle 允许码集合），内部断言写入 `load/reconnect-check` 与非 OK 合成 `MicroCheck`（失败时 `micro-check` 在 strict/lenient 同时失败）。
+
+三阶段：
+- **长断网超过 MaxReconnects**：独立客户端连接使用 `nats.MaxReconnects(2)`、40ms ReconnectWait 与 5–10ms jitter；对 service 0 `Slow` unary 发起挂起调用，30ms 后 `proxy.Cut()` 并保持 700ms。断言连接最终 `IsClosed()`（重连额度耗尽）、挂起调用以传输类错误返回（记录 `proxy-cut` 窗口，oracle 按窗口允许 `unavailable`/`deadline_exceeded`/`data_loss`）、同一已关闭 Transport 的下一次调用返回 `unavailable`、客户端 `StreamTracker` 归零；恢复 proxy 后新建独立连接/Transport 的调用必须成功。
+- **多 endpoint failover**：在同一 NATS 进程前创建两个额外 loopback 代理 A/B，独立客户端使用 `nats.DontRandomize()` + 两个 URL 首先连 A；初始调用成功后在 A 上发起挂起 `Slow` 调用并于 30ms 后只 `Cut` A。断言客户端在不切主代理（mount 保持在线）的情况下重连到 B、B 上后续调用成功、挂起调用要么成功要么以允许的传输类错误结束，并记录 `proxy-cut` 窗口与资源归零。该验证只覆盖同进程双 loopback endpoint，不等价于跨主机 DNS/多集群 failover。
+- **重连风暴与 Transport churn**：先 `Shutdown` replica mount 改变 queue-group 成员，再对主代理执行 6 轮 50ms cut / 60ms restore（总计约 1.5s），期间并发 worker 混合发起 unary 与 server-stream 调用（无 `ExpectedCode`，成功走完整摘要/metadata 校验，失败仅在 `proxy-flap` 窗口允许码集合内）；结束后恢复链路、等待全部连接重连并重新 `Mount` replica（新 generation side），断言共享 Transport 与 mount 恢复后 unary/stream/replica 调用成功，且 replicated service 的 32 次调用重新由 primary 与 remounted replica 双方分担。随后分别用挂起 `Slow` 调用验证 `Transport.Close` 与 `Transport.Shutdown` 会中止在途调用并释放流资源（记录 `client-restart`/`client-shutdown` 窗口），新建 Transport 调用成功。
+- **语义边界**：`MaxReconnects` 耗尽后 `nats.Conn` 永久关闭，connectnats 不自动重建 Transport，调用方需要新建连接/Transport；core NATS 不重传，挂起请求不会在重连后重放，失败调用仍遵循 at-most-once；重连风暴期间部分调用可能成功、部分以传输类错误结束，场景不保证每次风暴的调用条数固定（调度相关），仅保证内部断言与 oracle 通过。不修改被测库线协议/API/默认值，跨机 WAN、route 分区、NATS 集群 endpoint 列表与长时 soak 仍不在本轮验证范围。
+
+**证据**（Go 1.28rc1，Windows；`bin/nats-server.exe` v2.15.4）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `reconnect-patterns` 默认值与拒绝 `--faults`/`--frame-faults`。
+- `--seed 1`：45 calls（40 ok + 5 错误，含长断网挂起/关闭 Transport/端点 failover 挂起与 churn 调用），19 项内部断言 0 失败，5 个合成故障窗口（proxy-cut 700ms、proxy-cut 91ms、proxy-flap 1509ms、client-restart/client-shutdown），handlers 43/43，strict/lenient PASS、known-boundaries=0；`--seed 2`：45 calls PASS。
+- `go run -race --seed 1`：63 calls（57 ok + 6 错误），19 项断言 0 失败，handlers 60/60，strict/lenient PASS；风暴期间调用条数随调度波动，属预期。
+
 ## 已知限制
 
 - 当前实现单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits；3 节点集群/route 分区、netem、ACL/auth、跨机慢消费者尾延迟、配置重载、lame-duck、burst 负载与真实跨主机拓扑尚未实现。

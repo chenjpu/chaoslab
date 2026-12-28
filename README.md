@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`；`burst` 目前保留未实现。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`；`burst` 目前保留未实现。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -68,6 +68,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `protocol-adversarial` | 10s | 2 | 8 | 定向协议对抗：重复 ready、ready 前 headers/msg、迟到 headers/元数据、序号缺口/重复/乱序/倒退、非法 credit、坏 end/trailer（CRLF/NUL）、缺/重 header、非法 codec/procedure/inbox、无 header 能力、503 no-responders、NATS status 混淆、`ErrMaxPayload` 控制帧降级 |
 | `resource-limits` | 10s | 2 | 5 | 定向资源与选项矩阵：并发槽/一元 deadline 准入、读写/发送/头/流字节预算、窗口/stream budget/send stall/idle/keepalive/max call duration、codec/压缩/元数据/帧头预算，共 34 个 variant，逐调用断言预期错误码与资源归零 |
 | `replica-failover` | 10s | 1 | 5 | 定向多 mount / queue group / replica failover / micro 一致性：双 mount 分布、主 mount `Shutdown` 后 replica 接管、remount 新 generation 路由与 `$SRV.PING/INFO/STATS` 对账（固定 3 轮） |
+| `reconnect-patterns` | 10s | 1 | 5 | 定向重连与断网模式：超过 `MaxReconnects` 的长断网与挂起调用、双 loopback endpoint failover、重连风暴 + replica 成员变化、`Transport.Close`/`Shutdown` churn 与恢复 |
 | `burst` | — | — | — | 保留，尚未实现 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
@@ -132,6 +133,12 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 每个 variant 使用 `ExpectedCode`/`ExpectedErrorContains` 校验预期错误码与关键文案；成功 variant 继续匹配 digest、消息计数与响应 header/trailer；不归零时覆盖为 `internal` 并写入 `events.jsonl` 的 `load/limits-check`。构造期选项非法值校验仍由 `repro/optionmatrix` 探针覆盖（归 `hardening`），不在该场景内作为 bug 统计。该场景拒绝非空 `--faults` 与 `--frame-faults`。
 
 `replica-failover` 是定向场景：固定执行 3 轮，在真实 NATS 单进程与共享客户端上验证多 mount 与 micro discovery 一致性。每轮先确认主 mount 与 replica mount 同时在线时 replicated service 的 32 次 `Ping` 由双方 queue group 成员共同分担；随后对主 mount 调用 `Service.Shutdown`，验证旧 generation 的 `$SRV.PING.<name>` 不再应答、replicated service 的 8 次调用全部由 replica 接管成功、非 replicated service 的 3 次调用返回预期 `unavailable`；再重新 `Mount` 主服务子树（含 micro），验证 generation 递增后 `$SRV.PING.<name>` 返回新的实例 ID 且 name/version 稳定、`$SRV.STATS.<name>` 新 generation 从 0 开始、2 次真实调用后 `Ping` endpoint `NumRequests==2`、新 generation 重新加入 queue group 分担 24 次 replicated 调用。结束时 8 个并发 `$SRV.PING` 必须返回同一当前 generation ID，未知 discovery 名称必须返回错误；最终 micro checks 与 oracle 继续校验全部服务 PING/INFO/STATS 并对账最终 generation 的 metrics side。内部断言以 `load/replica-check` 事件与合成 `MicroCheck` 失败呈现（`micro-check` 在 strict/lenient 同时失败）。该场景不注入代理/连接故障，跨机重连与 endpoint failover 留给 #22；拒绝非空 `--faults`/`--frame-faults`，详见 [ADR-CL-025](docs/decisions.md)。
+
+`reconnect-patterns` 是定向场景，包含三段并记录合成故障窗口（`faults.jsonl`）供双 oracle 判定：
+- 长断网：独立客户端配置 `nats.MaxReconnects(2)` 与 40ms 重连间隔，`Slow` unary 挂起后切断主代理 700ms；断言连接永久关闭、挂起调用以传输类错误返回、同一已关闭 Transport 的下一次调用为 `unavailable`、资源归零；恢复后新建连接/Transport 调用成功。
+- 多 endpoint failover：在同一 NATS 进程前额外创建两个 loopback 代理 A/B，客户端按 URL 顺序先连 A；只切断 A 后断言客户端重连到 B、新调用成功、挂起调用成功或干净失败，且主代理上的 mount 不受影响。该验证是同进程双 loopback endpoint，不等价于跨主机/多集群 failover。
+- 重连风暴与 Transport churn：先 `Shutdown` replica mount 改变 queue-group 成员，再对主代理执行 6 轮 50ms cut / 60ms restore，期间并发混合 unary 与 server-stream 调用；恢复后等待全部连接重连、重新 `Mount` replica（新 generation），断言共享 Transport 与 mount 恢复、replicated service 重新由双方分担；随后用挂起 `Slow` 调用验证 `Transport.Close` 与 `Transport.Shutdown` 中止在途调用并归零资源，新建 Transport 恢复成功。
+边界：`MaxReconnects` 耗尽后 `nats.Conn` 永久关闭，connectnats 不自动重建 Transport；core NATS 不重传，挂起请求不会重放（at-most-once），调用方需新建连接/Transport；风暴期间成功/失败调用条数随调度波动，属预期。该场景拒绝非空 `--faults`/`--frame-faults`，详见 [ADR-CL-026](docs/decisions.md)。
 
 尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点 NATS 集群与 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、跨机慢消费者尾延迟、burst 场景，以及未来通过独立拓扑适配层接入的线上 NATS 集群。
 
