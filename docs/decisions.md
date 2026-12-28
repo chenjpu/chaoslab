@@ -535,6 +535,12 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 新增 `cluster-gateway-faults` 场景（要求 4 个 gateway `--cluster-urls` 与对应 `--cluster-containers`，拒绝 faults/frame-faults）：在 B 集群 b1/b2 上同时挂载相同 `/gw/GwEcho` queue-group 服务（side `server:gateway#b1/b2`）；A1 pinned 客户端 16 次调用验证 B1/B2 双方分担；`docker kill` B1 后 8 次调用全部由 B2 接管且 B1 delta=0；`docker start` B1 后外部连接重连、双方重新分担并验证 `$SRV.PING` 仍可达；区间记录为 `nats-kill` 故障窗口。本地 Docker 2×2 `nats:2.15.4` 实跑 seed1/seed2/race 均 40 calls PASS，4 项检查全过（baseline 6/10、failover 0/8、recovery 9/7、micro discovery），handlers 通过，验证后清理容器。
 
+## ADR-CL-039 `repro/reconnectpending` 客户端重连与在途 queue-group 请求语义用例
+
+**状态**：已采纳
+
+`repro/reconnectpending/repro_test.go`（`CHAOSLAB_REPRO=1` 门控）补充两个确定性用例，固定“客户端处理中重连”的语义：1) 请求已投递到某个 queue-group handler 且 handler 阻塞时通过 loopback 代理断开并恢复客户端连接，恢复后 handler 返回响应可从重订阅的 response inbox 到达，调用成功且 handler 总执行次数为 1（不重新平衡到另一成员、不重复）；2) 代理保持断开时 handler 返回响应，响应在无订阅期间丢失，调用最终以 `deadline_exceeded` 结束，handler 仍只执行 1 次（core NATS at-most-once，不重投、不重平衡）。该用例不引入 finding，仅作为重连语义回归。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
