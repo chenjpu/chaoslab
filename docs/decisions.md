@@ -563,6 +563,12 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**：Docker `nats:2.15.4` 实跑 `cluster-link-faults --seed 1` 18 calls PASS（seed2 18 calls PASS）；`cluster-leaf-faults --seed 1` 20 calls PASS（seed2 20 calls PASS）；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后清理容器。
 
+## ADR-CL-042 `soak` 周期混合负载、故障循环与资源漂移采样场景（#26 基础）
+
+**状态**：已采纳
+
+新增 `soak` 场景（默认 `duration=30s`、`workers=4`、`services=5`、`call_timeout=8s`、`settle=1s`、拒绝非空 `--faults`/`--frame-faults`）。负载使用混合 unary/client-stream/server-stream/bidi worker 持续运行；按 `duration/5`（1–10s）周期轮换 4 类故障：`proxy-delay` 400ms、`client-restart` 300ms、`service-shutdown` 400ms、`proxy-flap` 350ms，均记录标准故障窗口并继续由双 oracle 按允许码校验。每个周期采样 `soakSample`（时间、offset、goroutines、heap_alloc、live_streams、handlers_active、ledger_rows、cycle/fault）写入 `load/soak-sample` 事件和 `soak-samples.json`；结束时停止 worker、等待静默、采样 final 并执行 unary/stream/replicated recovery 调用（失败合成 `MicroCheck`）。Windows 实跑 `--duration 5s` 1328 calls，5 个故障窗口，handlers 1119/1119，strict/lenient PASS。真正长时 30m/2h soak 与 Linux/WSL 复跑仍未执行，Windows 短跑仅作调试；`#26` 长时验收尚未关闭。未修改被测库。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
