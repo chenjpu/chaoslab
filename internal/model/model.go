@@ -65,6 +65,8 @@ const (
 	LevelClusterNetworkFaults = "cluster-network-faults"
 	// LevelClusterReload is the external Docker cluster config reload profile.
 	LevelClusterReload = "cluster-reload"
+	// LevelClusterAuth is the external Docker cluster ACL/auth reload profile.
+	LevelClusterAuth = "cluster-auth"
 )
 
 // Call outcomes recorded in the ledger.

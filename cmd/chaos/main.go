@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -53,7 +53,7 @@ Run flags:
   --cluster-urls   comma-separated external NATS cluster URLs for cluster-smoke/cluster-faults (skips local nats-server/proxy)
   --cluster-containers  comma-separated disposable Docker container names matching --cluster-urls for cluster-faults
   --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults
-  --cluster-configs  comma-separated host nats.conf paths matching --cluster-urls for cluster-reload
+  --cluster-configs  comma-separated host nats.conf paths matching --cluster-urls for cluster-reload/cluster-auth
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -112,6 +112,7 @@ func list() {
 	fmt.Println("  cluster-faults Docker cluster node kill/stop/restart and primary/replica failover validation; requires --cluster-urls and --cluster-containers")
 	fmt.Println("  cluster-network-faults Docker cluster network partition and netem latency/loss via sidecar namespaces; requires --cluster-urls and --cluster-net-containers")
 	fmt.Println("  cluster-reload Docker cluster SIGHUP config reload (max_payload) validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
+	fmt.Println("  cluster-auth Docker cluster ACL/auth permissions and password reload validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
