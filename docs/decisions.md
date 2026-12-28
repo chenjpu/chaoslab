@@ -452,9 +452,29 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 - `docker compose -f deploy/docker/docker-compose.yml up -d` 后 3 容器 Up；`go run ./cmd/chaos run --scenario cluster-smoke --seed 1 --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224`：72 calls 全部 ok，handlers 72/72，strict/lenient PASS、known-boundaries=0；事件记录 `primary_server=nats-1`、`replica_server=nats-2`、`client_server=nats-3`、`monitor_server=nats-2`，queue-group `primary_delta=13 replica_delta=19`，`$SRV.PING`/`INFO`/`STATS`（requests=8）均通过；`--seed 2` 72 calls PASS；`go run -race` 72 calls PASS。
 - `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `cluster-smoke` 默认值、缺少 `--cluster-urls` 拒绝、非集群场景携带 `--cluster-urls` 拒绝、非空 faults/frame-faults 拒绝。验证后已 `docker compose down -v` 清理容器与网络。
 
+## ADR-CL-031 `cluster-faults` Docker 集群节点 kill/优雅停止与主节点 failover（#15/#16 续）
+
+**状态**：已采纳
+
+在 ADR-CL-030 的 Docker 三节点集群与外部目标骨架之上，补齐第一版集群故障后端与 `cluster-faults` 场景：
+
+- **稳定容器名**：`deploy/docker/docker-compose.yml` 为三节点设置 `container_name: chaoslab-nats-1/2/3`；新增 `model.Config.ClusterContainers` 与 CLI `--cluster-containers`（顺序与 `--cluster-urls` 一一对应）。`cluster-faults` 要求至少两个 URL 与容器且长度一致；`cluster-smoke` 不允许带容器参数，其他场景不允许 cluster 参数；两者都拒绝非空 `--faults`/`--frame-faults`。
+- **Docker 故障后端**：`cluster_faults.go` 通过 `docker kill`、`docker stop -t 2`、`docker start` 与 `docker inspect -f {{.State.Running}}` 控制一次性本地容器；不启动本地 `nats-server`，不创建 loopback 代理。每次 down/restart 区间写入 `FaultWindow`（`nats-kill`/`nats-stop`，target `cluster:<container>`）写入 `faults.jsonl`/`events.jsonl`。
+- **场景流程**：`cluster-faults` 默认 `duration=10s`、`workers=1`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`。
+  1. 基线：replicated service 的 queue-group 在 primary（node1）与 replica（node2）两个真实节点间分布（16 次调用两侧 metrics 均增长）。
+  2. `docker kill` replica 节点：确认容器停止；primary 继续服务 replicated 与 non-replicated 调用；`docker start` 后等待连接重连与队列重分布。
+  3. `docker stop -t 2` replica 节点：验证容器内真实优雅停止（不是 Windows 回退 Kill）期间 primary 继续服务，重启后 replica 重新加入 queue group。
+  4. `docker stop -t 2` primary 节点：non-replicated service 调用断言 `unavailable`（计划显式 `ExpectedCode`，oracle 校验）；replicated 调用全部成功并由 replica 接管；重启 primary 后 non-replicated 路由与 micro discovery 恢复、queue-group 重新跨节点分布；最终 micro checks 与 oracle 按 primary metrics side 对账 STATS。
+  每次断言写 `load/cluster-check` 与合成 `MicroCheck`；分布检查在重启后最多 3s 内轮询，允许 route 重建的短暂窗口。
+- **边界**：本轮只实现节点 kill/优雅 stop/start 与主节点 failover；route 分区、netem、reload、lame-duck、ACL/auth、TLS、leaf/gateway、跨机 WAN、长时 soak 仍未接入集群故障后端。`cluster-faults` 必须指向本地一次性 Docker 容器（`docker inspect` 校验运行状态），不得用于 `sys.dev`/`veas.dev` 等共享 context。未修改 `connectnats-go` 线协议/API/默认值。
+
+**证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 3 节点容器）：
+- `gofmt`（改动 Go 文件）、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`profiles_test.go` 覆盖 `cluster-faults` 默认值、容器数量/长度不匹配、非集群或 `cluster-smoke` 携带容器参数、非空 faults/frame-faults 拒绝。
+- 实跑 `cluster-faults --seed 1 --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 --cluster-containers chaoslab-nats-1,chaoslab-nats-2,chaoslab-nats-3`：96 calls（93 ok + 3 预期 `unavailable`），7 项 `cluster-check` 全部通过（基线/恢复分布分别 primary/replica 两侧均有计数，primary 停机期间 replica 接管且 non-replicated 为 unavailable），3 个故障窗口（replica `nats-kill`、replica `nats-stop`、primary `nats-stop`），handlers 93/93，strict/lenient PASS、known-boundaries=0；`--seed 2` 96 calls PASS；`go run -race` 96 calls PASS（无 data race）。每次运行约 30s（容器重启等待）。验证后已 `docker compose down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）与 `cluster-smoke` 只读外部集群场景，但容器 stop/start、route 分区、netem、ACL/auth、配置重载、lame-duck、TLS、leaf/gateway、跨机 WAN 与长时 soak 的集群故障后端尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景与 `cluster-faults` 节点 kill/优雅 stop/start/failover 场景；route 分区、netem、ACL/auth、配置重载、lame-duck、TLS、leaf/gateway、跨机 WAN 与长时 soak 的集群故障后端尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

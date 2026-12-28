@@ -57,6 +57,9 @@ const (
 	// LevelClusterSmoke is the external NATS cluster connectivity, routing,
 	// queue-group and micro discovery smoke profile.
 	LevelClusterSmoke = "cluster-smoke"
+	// LevelClusterFaults is the external Docker cluster node kill/stop/restart
+	// and failover profile.
+	LevelClusterFaults = "cluster-faults"
 )
 
 // Call outcomes recorded in the ledger.
@@ -103,9 +106,12 @@ type Config struct {
 	FaultSet              []string      `json:"fault_set,omitempty"`
 	FrameFaults           []string      `json:"frame_faults,omitempty"`
 	// ClusterURLs selects the external cluster target mode; it is only valid
-	// with the cluster-smoke scenario and skips the local nats-server/proxy.
+	// with cluster-smoke/cluster-faults and skips the local nats-server/proxy.
 	ClusterURLs []string `json:"cluster_urls,omitempty"`
-	OutDir      string   `json:"out_dir"`
+	// ClusterContainers maps each ClusterURLs entry to a disposable Docker
+	// container name used by cluster-faults for node kill/stop/start.
+	ClusterContainers []string `json:"cluster_containers,omitempty"`
+	OutDir            string   `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the

@@ -1,6 +1,7 @@
 services:
   nats-1:
     image: nats:2.15.4
+    container_name: chaoslab-nats-1
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
       - ./nats-1.conf:/etc/nats/nats.conf:ro
@@ -9,6 +10,7 @@ services:
       - "18222:8222"
   nats-2:
     image: nats:2.15.4
+    container_name: chaoslab-nats-2
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
       - ./nats-2.conf:/etc/nats/nats.conf:ro
@@ -16,6 +18,7 @@ services:
       - "14223:4222"
   nats-3:
     image: nats:2.15.4
+    container_name: chaoslab-nats-3
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
       - ./nats-3.conf:/etc/nats/nats.conf:ro

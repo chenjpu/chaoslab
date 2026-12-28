@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -47,7 +47,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--connection-drain-window`：本次运行含 `proxy-cut`/`proxy-flap`/`nats-kill`/`nats-stop`/`max-payload` 连接丢失故障时使用的更宽排空窗口，默认 10s。
 - `--faults`：逗号分隔的故障列表，`none` 表示不注入；省略时 smoke 使用 `proxy-delay,service-shutdown`，light/heavy 使用全部当前故障。
 - `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`/`mutate`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）；`mutate` 还支持 `set_header`/`append_header`（`Name:Value`，多个用 `|` 分隔）、`remove_header`（`|` 分隔）与 `payload`（替换载荷）。
-- `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 `cluster-smoke` 使用；设置后跳过本地 `nats-server` 与 loopback 代理。
+- `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 `cluster-smoke`/`cluster-faults` 使用；设置后跳过本地 `nats-server` 与 loopback 代理。
+- `--cluster-containers`：与 `--cluster-urls` 顺序对应的一次性 Docker 容器名，仅 `cluster-faults` 使用。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
@@ -73,6 +74,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `burst` | 10s | 2 | 5 | 定向负载形状矩阵（固定 2 轮）：零消息 server/client/bidi 流、unary 0/1 字节与 1 MiB payload、512/256/128 条长流、6 形状并发混合 |
 | `compound-faults` | 10s | 2 | 5 | 定向重叠/复合故障（固定 2 轮）：`proxy-delay+client-cancel`、`proxy-flap+service-shutdown`、`proxy-bandwidth+client-restart`，记录 `overlap_with` 与 `fault-overlap` 事件 |
 | `cluster-smoke` | 10s | 1 | 5 | 外部 NATS 集群只读冒烟（需 `--cluster-urls`）：跨节点四形状 RPC、queue-group 分布、micro `$SRV.PING/INFO/STATS` 与 STATS/metrics 对账；不启动本地 NATS/代理 |
+| `cluster-faults` | 10s | 1 | 5 | 外部 Docker 集群故障（需 `--cluster-urls` 与 `--cluster-containers`）：replica 节点 kill/优雅 stop/start 后重新加入 queue group，primary 节点优雅 stop 时 replicated 调用由 replica 接管、non-replicated 返回 `unavailable`，恢复后路由与 micro 对账 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 
@@ -155,12 +157,17 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 docker compose -f deploy/docker/docker-compose.yml up -d
 go run ./cmd/chaos run --scenario cluster-smoke --seed 1 \
   --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224
+go run ./cmd/chaos run --scenario cluster-faults --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 \
+  --cluster-containers chaoslab-nats-1,chaoslab-nats-2,chaoslab-nats-3
 docker compose -f deploy/docker/docker-compose.yml down -v
 ```
 
+`cluster-faults` 只操作一次性本地容器（固定 `container_name` 为 `chaoslab-nats-1/2/3`）：replica 节点 `docker kill` 与 `docker stop -t 2` 后 primary 继续服务、重启后 replica 重新加入 queue group；primary 节点 `docker stop -t 2` 后 non-replicated 调用返回 `unavailable`、replicated 调用由 replica 接管，重启后路由与 micro discovery 恢复。每个 down/restart 区间记录为 `nats-kill`/`nats-stop` 故障窗口。route 分区、netem、reload、lame-duck、ACL/auth、TLS/leaf/gateway、soak 仍未接入，详见 [ADR-CL-031](docs/decisions.md)。
+
 `cluster-smoke` 是外部集群 target 的只读骨架：不启动本地 `nats-server`、不创建 loopback 代理；client/monitor 连接全部 URL，primary mount 固定连第一个 URL、replica mount 固定连第二个 URL，验证四类 RPC 跨节点往返、replicated service 的 queue-group 在真实 route 上由两节点共同分担、`$SRV.PING/INFO/STATS` 与最终 STATS/metrics 对账。每轮/断言写入 `load/cluster-check`，失败合成 `MicroCheck`。该场景拒绝非空 `--faults`/`--frame-faults`，只用于非破坏性集群验证；共享 context（如 `sys.dev`/`veas.dev`）不作为破坏性目标。容器 stop/start、route 分区、netem、reload、lame-duck、ACL/auth、TLS、leaf/gateway、长时 soak 的集群故障后端尚未接入，详见 [ADR-CL-030](docs/decisions.md)。
 
-尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点集群上的容器故障/route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、TLS/leaf/gateway、跨机慢消费者尾延迟与长时 soak、通用随机负载的重叠故障规划器，以及未来通过独立拓扑适配层接入的线上 NATS 集群（仅非破坏性验证）。
+尚未纳入当前实现、按计划后续补齐的故障源包括：3 节点集群上的 route 分区、netem 延迟/抖动/丢包/重复/乱序/带宽限制、lame-duck 与配置重载、ACL/auth 变化、TLS/leaf/gateway、跨机慢消费者尾延迟与长时 soak、通用随机负载的重叠故障规划器，以及未来通过独立拓扑适配层接入的线上 NATS 集群（仅非破坏性验证）。
 
 ## Oracle 双判定
 
