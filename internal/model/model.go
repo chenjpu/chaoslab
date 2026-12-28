@@ -67,6 +67,8 @@ const (
 	LevelClusterReload = "cluster-reload"
 	// LevelClusterAuth is the external Docker cluster ACL/auth reload profile.
 	LevelClusterAuth = "cluster-auth"
+	// LevelClusterTLSLeaf is the external Docker TLS cluster + leafnode profile.
+	LevelClusterTLSLeaf = "cluster-tls-leaf"
 )
 
 // Call outcomes recorded in the ledger.
@@ -124,7 +126,9 @@ type Config struct {
 	// ClusterConfigs maps each ClusterURLs entry to its host-side nats.conf
 	// path used by cluster-reload to edit and SIGHUP-reload a node.
 	ClusterConfigs []string `json:"cluster_configs,omitempty"`
-	OutDir         string   `json:"out_dir"`
+	// ClusterCA is a host CA bundle path used to verify TLS cluster URLs.
+	ClusterCA string `json:"cluster_ca,omitempty"`
+	OutDir    string `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the

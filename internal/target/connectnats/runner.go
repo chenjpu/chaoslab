@@ -530,6 +530,9 @@ func (r *Runner) connectNatsURLs(name string, urls []string) (*nats.Conn, error)
 			r.event("", "nats-error", err.Error(), map[string]any{"conn": name})
 		}),
 	}
+	if r.cfg.ClusterCA != "" {
+		opts = append(opts, nats.RootCAs(r.cfg.ClusterCA))
+	}
 	conn, err := nats.Connect(url, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s to %s: %w", name, url, err)

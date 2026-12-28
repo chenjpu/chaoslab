@@ -214,6 +214,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == clusterAuthScenario {
 		return r.executeClusterAuth(ctx)
 	}
+	if r.cfg.Scenario == clusterTLSLeafScenario {
+		return r.executeClusterTLSLeaf(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

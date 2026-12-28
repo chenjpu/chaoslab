@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -54,6 +54,7 @@ Run flags:
   --cluster-containers  comma-separated disposable Docker container names matching --cluster-urls for cluster-faults
   --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults
   --cluster-configs  comma-separated host nats.conf paths matching --cluster-urls for cluster-reload/cluster-auth
+  --cluster-ca  host CA bundle path for TLS cluster URLs (cluster-tls-leaf)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -113,6 +114,7 @@ func list() {
 	fmt.Println("  cluster-network-faults Docker cluster network partition and netem latency/loss via sidecar namespaces; requires --cluster-urls and --cluster-net-containers")
 	fmt.Println("  cluster-reload Docker cluster SIGHUP config reload (max_payload) validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
 	fmt.Println("  cluster-auth Docker cluster ACL/auth permissions and password reload validation; requires --cluster-urls, --cluster-containers, and --cluster-configs")
+	fmt.Println("  cluster-tls-leaf TLS Docker cluster + leafnode bridge validation; requires four --cluster-urls (3 hub + leaf) and --cluster-ca")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
@@ -148,6 +150,7 @@ func runScenario(args []string) int {
 	clusterContainersSpec := fs.String("cluster-containers", "", "comma-separated disposable Docker container names for cluster-faults")
 	clusterNetContainersSpec := fs.String("cluster-net-containers", "", "comma-separated network-namespace sidecar names for cluster-network-faults")
 	clusterConfigsSpec := fs.String("cluster-configs", "", "comma-separated host nats.conf paths for cluster-reload")
+	clusterCA := fs.String("cluster-ca", "", "host CA bundle path for TLS cluster URLs")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -203,6 +206,7 @@ func runScenario(args []string) int {
 		ClusterContainers:     clusterContainers,
 		ClusterNetContainers:  clusterNetContainers,
 		ClusterConfigs:        clusterConfigs,
+		ClusterCA:             *clusterCA,
 		OutDir:                *outDir,
 	}
 

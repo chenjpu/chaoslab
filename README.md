@@ -36,7 +36,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 
 `run` 的参数：
 
-- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`。
+- `--scenario`：`smoke`、`light`、`heavy`、`opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults`、`cluster-smoke`、`cluster-faults`、`cluster-network-faults`、`cluster-reload`、`cluster-auth`、`cluster-tls-leaf`。
 - `--seed`：确定性种子，默认 1。
 - `--duration`：负载时长；省略时用 profile 默认值。
 - `--workers`：并发负载 worker 数；省略时按 profile 选择。
@@ -50,7 +50,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 `cluster-smoke`/`cluster-faults` 使用；设置后跳过本地 `nats-server` 与 loopback 代理。
 - `--cluster-containers`：与 `--cluster-urls` 顺序对应的一次性 Docker 容器名，仅 `cluster-faults` 使用。
 - `--cluster-net-containers`：与 `--cluster-urls` 顺序对应的网络命名空间 sidecar 名，仅 `cluster-network-faults` 使用。
-- `--cluster-configs`：与 `--cluster-urls` 顺序对应的宿主机 `nats.conf` 路径，仅 `cluster-reload` 使用。
+- `--cluster-configs`：与 `--cluster-urls` 顺序对应的宿主机 `nats.conf` 路径，仅 `cluster-reload`/`cluster-auth` 使用。
+- `--cluster-ca`：宿主机 CA 证书路径，`cluster-tls-leaf` 用于验证 `tls://` 集群 URL。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
@@ -80,6 +81,7 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cluster-network-faults` | 10s | 1 | 5 | 外部 Docker 集群网络故障（需 `--cluster-urls` 与 `--cluster-net-containers`）：node-2 网络断开隔离/恢复后的 queue-group 验证，以及全节点 `tc netem` 80ms±10ms/2% loss 延迟丢包与清理恢复 |
 | `cluster-reload` | 10s | 1 | 5 | 外部 Docker 集群配置重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：编辑宿主机配置 + SIGHUP 降低 `max_payload` 后 96 KiB 请求被拒绝、恢复配置后重新成功 |
 | `cluster-auth` | 10s | 1 | 5 | 外部 Docker 集群 ACL/auth 重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：limited 用户初始/重载 publish 权限、密码轮换 secret1→secret2，恢复配置后数据面仍成功 |
+| `cluster-tls-leaf` | 10s | 1 | 5 | TLS hub 集群 + leafnode 桥接（需 4 个 `tls://` URL 与 `--cluster-ca`）：hub 客户端经 leafnode 调用 leaf 独有服务、leaf-only 客户端调用 hub 服务、`$SRV.PING` 经 TLS monitor 校验 |
 
 `late-frame` 是定向场景：setup 按 procedure 对 server-stream `Count` 分别延迟 `server -> client` 的 `ready`（`/svc01/Count`、`/svc02/Count`）、`headers`（`/svc03/Count`）、`msg`（`/svc04/Count`）或 `end`（`/svc05/Count`）50ms；`Count` handler 在首条响应前显式 `SendHeaders`，使 `headers` 成为独立帧。worker 轮转 5 种终止变体（`late-ready-cancel`、`late-ready-close`、`late-headers-cancel`、`late-msg-cancel`、`late-end-cancel`），在 ready 后或 opening 中取消/Close 时触发终态，让对应迟到帧在终态之后到达；调用记录标记 `ExpectNoHeader`/`ExpectNoTrailer`，oracle 对可见的迟到 header/trailer 报 `late-response-header-visible` / `late-response-trailer-visible`（strict 与 lenient 都失败）。该场景同样管理自己的注入，拒绝非空 `--faults` 与 `--frame-faults`。
 

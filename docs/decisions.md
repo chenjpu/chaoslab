@@ -513,9 +513,17 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**：Docker 3 节点 `nats:2.15.4` 实跑 `cluster-auth --seed 1`：4 项检查全部通过（limited-user-permissions、reload-publish-permissions、reload-password-rotation、restore-original-auth），1 次数据面调用成功，handlers 1/1，strict/lenient PASS；`--seed 2` 与 `go run -race` 通过；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；配置文件恢复原内容，容器已清理。
 
+## ADR-CL-036 TLS 集群与 leafnode 场景（#26 续）
+
+**状态**：已采纳
+
+新增 `deploy/docker/docker-compose.tls-leaf.yml`、`nats-{1,2,3}-tls.conf`、`nats-leaf.conf` 与 `gen-certs.ps1`：脚本用 openssl 在已 gitignore 的 `deploy/docker/certs/` 生成测试 CA/服务器证书（SAN 含 nats-1/2/3/leaf/localhost/127.0.0.1），hub 三节点客户端/路由/leafnode 监听均启用 TLS，leaf 容器通过 TLS 连接三 hub leafnode。新增 `Config.ClusterCA`/`--cluster-ca` 与 `cluster-tls-leaf` 场景（要求 4 个 `tls://` URL：3 hub + 1 leaf 与 CA）。`connectNatsURLs` 在设置 CA 时追加 `nats.RootCAs`；`setupCluster` 以 TLS 建立 client/monitor/mount 连接并运行 micro checks。场景加载阶段在 leafnode 上挂载独有服务 `/leaf/LeafEcho`（side `server:leaf#g1`），用 pinned hub 客户端调用 8 次验证经 leafnode 到达 leaf 服务且 leaf metrics 增量=8；再用仅连 leaf 的客户端调用 hub service0 8 次验证反向路由；同时验证 `$SRV.PING` 经 TLS monitor 正常。未实现 gateway（独立两 cluster 互联）故障/拓扑场景，仅 leafnode；未修改 connectnats 线协议/API/默认值。
+
+**证据**：Docker 3 hub + 1 leaf `nats:2.15.4` TLS 集群实跑 `cluster-tls-leaf --seed 1`：16 calls 全部 ok，3 项 cluster-check 通过（leaf_delta=8、leaf-client-to-hub、$SRV.PING），handlers 16/16，strict/lenient PASS；`--seed 2` 与 `go run -race` 均 16 calls PASS；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后 `docker compose -f deploy/docker/docker-compose.tls-leaf.yml down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景与 `cluster-auth` ACL/auth 动态重载场景；仅 route 端口选择性过滤、定向单链路 netem、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景与 `cluster-tls-leaf` TLS 集群+leafnode 场景；仅 route 端口选择性过滤、定向单链路 netem、gateway、跨机 WAN 与长时 soak 尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
