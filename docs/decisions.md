@@ -529,6 +529,12 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**：Docker 2×2 `nats:2.15.4` gateway 拓扑实跑 `cluster-gateway --seed 1`：16 calls 全部 ok，3 项 cluster-check 通过（gw_delta=8、primary_delta=8、$SRV.PING），handlers 16/16，strict/lenient PASS；`--seed 2` 与 `go run -race` 均 16 calls PASS；`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；验证后 `docker compose -f deploy/docker/docker-compose.gateway.yml down -v` 清理。
 
+## ADR-CL-038 `cluster-gateway-faults` gateway 节点故障 failover（#26 续）
+
+**状态**：已采纳
+
+新增 `cluster-gateway-faults` 场景（要求 4 个 gateway `--cluster-urls` 与对应 `--cluster-containers`，拒绝 faults/frame-faults）：在 B 集群 b1/b2 上同时挂载相同 `/gw/GwEcho` queue-group 服务（side `server:gateway#b1/b2`）；A1 pinned 客户端 16 次调用验证 B1/B2 双方分担；`docker kill` B1 后 8 次调用全部由 B2 接管且 B1 delta=0；`docker start` B1 后外部连接重连、双方重新分担并验证 `$SRV.PING` 仍可达；区间记录为 `nats-kill` 故障窗口。本地 Docker 2×2 `nats:2.15.4` 实跑 seed1/seed2/race 均 40 calls PASS，4 项检查全过（baseline 6/10、failover 0/8、recovery 9/7、micro discovery），handlers 通过，验证后清理容器。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
