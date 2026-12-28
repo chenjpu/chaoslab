@@ -541,6 +541,18 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 `repro/reconnectpending/repro_test.go`（`CHAOSLAB_REPRO=1` 门控）补充两个确定性用例，固定“客户端处理中重连”的语义：1) 请求已投递到某个 queue-group handler 且 handler 阻塞时通过 loopback 代理断开并恢复客户端连接，恢复后 handler 返回响应可从重订阅的 response inbox 到达，调用成功且 handler 总执行次数为 1（不重新平衡到另一成员、不重复）；2) 代理保持断开时 handler 返回响应，响应在无订阅期间丢失，调用最终以 `deadline_exceeded` 结束，handler 仍只执行 1 次（core NATS at-most-once，不重投、不重平衡）。该用例不引入 finding，仅作为重连语义回归。
 
+## ADR-CL-040 `repro/resourceperception` 连接关闭/重连与服务端错误清理的双向感知用例
+
+**状态**：已采纳
+
+`repro/resourceperception/repro_test.go`（`CHAOSLAB_REPRO=1`）补充 4 个确定性用例，验证客户端动作→服务端感知与服务端错误/回收→客户端感知：
+1. `TestClientTransportCloseCancelsServerHandler`：客户端 `Transport.Close` 在活跃 server-stream 上发送 cancel，服务端 handler ctx 收到 `context.Canceled`，两侧 `StreamTracker` 归零；新客户端随后 unary 调用成功。
+2. `TestClientConnectionLossObservedByServerKeepalive`：直接关闭底层 `nats.Conn`（无法送 cancel），服务端通过 80ms/240ms keepalive 超时感知连接丢失并取消 handler，`context.Canceled` 且两侧流资源归零。
+3. `TestClientReconnectPreservesActiveServerStream`：代理切断并快速恢复客户端连接（不丢帧）时服务端 handler 不被取消，当前流继续发送 second 帧、客户端收到 `io.EOF`，两侧资源归零。
+4. `TestServerErrorAndCleanupReachesClient`：服务端 handler 发送首条消息后返回 `InvalidArgument` 错误，客户端收到相同错误码与文案，两侧 `StreamTracker` 立即归零；同一 Transport 后续 unary 成功（资源可复用）。
+
+**证据**：`CHAOSLAB_REPRO=1 go test ./repro/resourceperception -v -count=1` 4/4 PASS（约 0.6s）；`-race` PASS；`go vet ./...`、`go test ./...` 通过。不修改被测库，不新增 finding。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景与 `cluster-gateway` 双集群 gateway 场景；仅 route 端口选择性过滤、定向单链路 netem、跨机 WAN 与长时 soak 尚未实现。
