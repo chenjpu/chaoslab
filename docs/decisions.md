@@ -602,6 +602,16 @@ Linux/WSL 复跑 `heavy --duration 30s` 时暴露三类非被测库缺陷问题�
 - **长跑 harness 内存释放**：Linux/WSL 默认 5m `heavy --seed 1`（提交 `4ff4631`）共 225780 calls（185310 ok + 40470 error），13 个故障窗口、handlers 201541/201541、lenient PASS、known-boundaries=0，但 strict 报 `heap-growth`：teardown 后 heap=76,782,760 bytes vs baseline=708,000（超过 64 MiB slack）。`heap.pprof` 显示 55.17 MB 来自 `fault.(*Proxy).recordMilestone`（每个 stream 的 milestone 表在 oracle 消费后仍被 `r.proxy` 保留），另有 5.02 MB 归属 `connectFieldsFromHeaders` 的 stream 字符串。修复：`Proxy.ClearMilestones()` 清空 milestone 表，`Runner.releaseRunState` 在 oracle/cancelChecks 完成后调用并清除 milestone handler；`TestProxyMilestoneHandlerAndFilters` 增加清理断言。该问题是 harness 保留状态，不是 connectnats 泄漏。
 - **证据**：Linux/WSL `soak --seed 1 --duration 30s` 9695 calls strict/lenient PASS、known-boundaries=0；`soak-samples.json` 7 个样本，baseline→final：goroutines 52→44、fds 26→26（known=true）、NATS 连接 4→4、订阅 19→19、live=0、handlers=0；`soak-recovery` 与 `soak-resource-drift` 均通过。`gofmt`、`go vet ./...`、`go test ./...` 通过。修复后的 5m `heavy` 多 seed 复跑在后续证据记录；本轮未修改 connectnats 线协议/API/默认值。
 
+## ADR-CL-046 本地 Docker 集群 NATS 版本覆盖：`NATS_IMAGE` 可配置（#25 续）
+
+**状态**：已采纳
+
+- 四个本地 compose 文件（`docker-compose.yml`、`docker-compose.tls-leaf.yml`、`docker-compose.gateway.yml`、`docker-compose.tls-gateway.yml`）的 NATS 镜像改为 `${NATS_IMAGE:-nats:2.15.4}`，默认行为不变；`deploy/docker/README.md` 记录 PowerShell 覆盖与清理命令。
+- 版本矩阵实跑（Windows Docker Engine 29.10.2 linux/amd64，本地可用镜像）：
+  - `nats:2.11.17-alpine`：`cluster-smoke --seed 1` 72 calls PASS（summary `nats_version=2.11.17`）；`cluster-tls-leaf --seed 1` 16 calls PASS；两者 strict/lenient 0、known-boundaries=0，验证后 `docker compose ... down -v` 清理。
+  - `nats:2.15.4` 为默认镜像，此前 ADR-CL-030～044 的集群/网络/重载/ACL/TLS/leaf/gateway/mTLS 场景与故障场景均在该版本实跑。
+- 边界：未下载/未验证其他 NATS 版本（例如 2.10/2.12/2.14），端口/route/gateway 在更老版本上的配置差异、进程 CPU/内存/fd 限制矩阵仍未执行；不修改 connectnats 线协议/API/默认值。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；仍剩仅 route 端口选择性过滤、跨机 WAN、证书轮换与 30m/2h 长时 soak 尚未实现/验证。

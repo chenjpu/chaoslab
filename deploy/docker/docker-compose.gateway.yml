@@ -1,6 +1,6 @@
 services:
   a1:
-    image: nats:2.15.4
+    image: ${NATS_IMAGE:-nats:2.15.4}
     container_name: chaoslab-gw-a1
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
@@ -9,7 +9,7 @@ services:
       - "34222:4222"
       - "38222:8222"
   a2:
-    image: nats:2.15.4
+    image: ${NATS_IMAGE:-nats:2.15.4}
     container_name: chaoslab-gw-a2
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
@@ -17,7 +17,7 @@ services:
     ports:
       - "34223:4222"
   b1:
-    image: nats:2.15.4
+    image: ${NATS_IMAGE:-nats:2.15.4}
     container_name: chaoslab-gw-b1
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
@@ -25,7 +25,7 @@ services:
     ports:
       - "34224:4222"
   b2:
-    image: nats:2.15.4
+    image: ${NATS_IMAGE:-nats:2.15.4}
     container_name: chaoslab-gw-b2
     command: ["-c", "/etc/nats/nats.conf"]
     volumes:
