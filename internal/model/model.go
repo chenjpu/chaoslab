@@ -40,6 +40,8 @@ const (
 	LevelCallbackPanic = "callback-panic"
 	// LevelProtocolAdversarial is the targeted malformed/forged frame profile.
 	LevelProtocolAdversarial = "protocol-adversarial"
+	// LevelResourceLimits is the targeted option/resource-limit matrix profile.
+	LevelResourceLimits = "resource-limits"
 )
 
 // Call outcomes recorded in the ledger.

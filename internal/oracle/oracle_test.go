@@ -15,6 +15,7 @@
 package oracle
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -157,6 +158,63 @@ func TestExpectedErrorMessageEmptyAfterDowngrade(t *testing.T) {
 	})
 	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
 		t.Fatalf("empty downgraded message still reported: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+// TestResourceLimitsExpectedErrorAndZeroLiveFixture pins the resource-limits
+// oracle contract: expected matrix errors pass when their code and message
+// match and every side drains to Live == 0; a wrong code or a live stream
+// still fails.
+func TestResourceLimitsExpectedErrorAndZeroLiveFixture(t *testing.T) {
+	t0 := baseTime()
+	cases := []struct{ code, contains string }{
+		{"resource_exhausted", "send stalled"},
+		{"invalid_argument", "requires a deadline"},
+		{"deadline_exceeded", "stream made no progress"},
+		{"unavailable", "server sent no frame"},
+		{"unimplemented", "unknown response encoding"},
+		{"internal", "duplicate header"},
+	}
+	calls := make([]model.CallRecord, 0, len(cases))
+	late := model.MetricsSnapshot{Name: "late", CapturedAt: t0.Add(time.Second)}
+	for i, tc := range cases {
+		call := failingCall(t0, tc.code)
+		call.ID = fmt.Sprintf("limits-%d", i)
+		call.Procedure = fmt.Sprintf("/svc01/Limit%d", i)
+		call.ExpectedCode = tc.code
+		call.ExpectedErrorContains = tc.contains
+		call.ErrorMessage = tc.contains + ": fixture"
+		calls = append(calls, call)
+		late.Counts = append(late.Counts, model.MetricCount{
+			Side: "client:limits", Procedure: call.Procedure, Started: 1, Ready: 1, Ended: 1,
+		})
+	}
+	evaluate := func(inputCalls []model.CallRecord, snapshot model.MetricsSnapshot) model.OracleReport {
+		return Evaluate(Input{
+			Calls:       inputCalls,
+			Late:        snapshot,
+			DrainWindow: 5 * time.Second,
+			Baseline:    model.ResourceSnapshot{Goroutines: 5},
+			Final:       model.ResourceSnapshot{Goroutines: 5},
+		})
+	}
+	report := evaluate(calls, late)
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("resource-limits fixture should pass: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	bad := append([]model.CallRecord(nil), calls...)
+	bad[0].ErrorCode = "internal"
+	report = evaluate(bad, late)
+	if countRule(report.Strict, "error-code-not-allowed") != 1 || countRule(report.Lenient, "error-code-not-allowed") != 1 {
+		t.Fatalf("wrong resource-limits code must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	leaked := late
+	leaked.Counts = append([]model.MetricCount(nil), late.Counts...)
+	leaked.Counts[0].Ended = 0
+	leaked.Counts[0].Live = 1
+	report = evaluate(calls, leaked)
+	if countRule(report.Lenient, "streams-not-drained") != 1 {
+		t.Fatalf("live resource-limits stream must fail lenient: %v", report.Lenient)
 	}
 }
 
