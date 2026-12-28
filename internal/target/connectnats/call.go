@@ -68,6 +68,7 @@ type callPlan struct {
 	LimitsVariant         string
 	MethodOverride        *MethodDef
 	ServiceOverride       string
+	ClientOverride        *connect.Client
 }
 
 func (r *Runner) methodForPlan(plan callPlan) *MethodDef {
@@ -187,6 +188,9 @@ func (r *Runner) invoke(ctx context.Context, plan callPlan) invokeResult {
 		return r.invokeFlowVariant(ctx, method, plan)
 	}
 	client := r.currentClient()
+	if plan.ClientOverride != nil {
+		client = plan.ClientOverride
+	}
 	switch plan.Shape {
 	case model.ShapeUnary:
 		return invokeUnary(ctx, client, plan, method)
