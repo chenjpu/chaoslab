@@ -199,6 +199,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == compoundFaultsScenario {
 		return r.executeCompoundFaults(ctx)
 	}
+	if r.cfg.Scenario == clusterSmokeScenario {
+		return r.executeClusterSmoke(ctx)
+	}
 
 	r.setPhase("probe")
 	r.event("probe", "phase-begin", "initial functional probes", nil)

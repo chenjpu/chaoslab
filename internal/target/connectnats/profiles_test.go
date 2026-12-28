@@ -111,6 +111,19 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		}
 	}
 
+	clusterCfg, err := ResolveConfig(model.Config{
+		Scenario:    "cluster-smoke",
+		Seed:        1,
+		ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"},
+	})
+	if err != nil {
+		t.Fatalf("cluster-smoke defaults: %v", err)
+	}
+	if clusterCfg.Duration != 10*time.Second || clusterCfg.Workers != 1 || clusterCfg.Services != 5 ||
+		clusterCfg.CallTimeout != 8*time.Second || clusterCfg.Settle != time.Second || len(clusterCfg.FaultSet) != 0 {
+		t.Fatalf("unexpected cluster-smoke defaults: %+v", clusterCfg)
+	}
+
 	for _, tc := range []struct {
 		name string
 		cfg  model.Config
@@ -148,6 +161,10 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"burst extra frame faults", model.Config{Scenario: "burst", FrameFaults: []string{"action=drop"}}},
 		{"compound-faults extra faults", model.Config{Scenario: "compound-faults", FaultSet: []string{"proxy-delay"}}},
 		{"compound-faults extra frame faults", model.Config{Scenario: "compound-faults", FrameFaults: []string{"action=drop"}}},
+		{"cluster-smoke missing urls", model.Config{Scenario: "cluster-smoke"}},
+		{"cluster-smoke extra faults", model.Config{Scenario: "cluster-smoke", ClusterURLs: []string{"nats://127.0.0.1:4222"}, FaultSet: []string{"proxy-delay"}}},
+		{"cluster-smoke extra frame faults", model.Config{Scenario: "cluster-smoke", ClusterURLs: []string{"nats://127.0.0.1:4222"}, FrameFaults: []string{"action=drop"}}},
+		{"local scenario cluster urls", model.Config{Scenario: "burst", ClusterURLs: []string{"nats://127.0.0.1:4222"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

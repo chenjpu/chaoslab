@@ -54,6 +54,9 @@ const (
 	LevelReconnectPatterns = "reconnect-patterns"
 	// LevelCompoundFaults is the targeted overlapping/compound fault profile.
 	LevelCompoundFaults = "compound-faults"
+	// LevelClusterSmoke is the external NATS cluster connectivity, routing,
+	// queue-group and micro discovery smoke profile.
+	LevelClusterSmoke = "cluster-smoke"
 )
 
 // Call outcomes recorded in the ledger.
@@ -99,7 +102,10 @@ type Config struct {
 	ConnectionDrainWindow time.Duration `json:"connection_drain_window,omitempty"`
 	FaultSet              []string      `json:"fault_set,omitempty"`
 	FrameFaults           []string      `json:"frame_faults,omitempty"`
-	OutDir                string        `json:"out_dir"`
+	// ClusterURLs selects the external cluster target mode; it is only valid
+	// with the cluster-smoke scenario and skips the local nats-server/proxy.
+	ClusterURLs []string `json:"cluster_urls,omitempty"`
+	OutDir      string   `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the

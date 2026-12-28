@@ -286,6 +286,9 @@ func (r *Runner) setup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(r.cfg.ClusterURLs) > 0 {
+		return r.setupCluster(ctx)
+	}
 	bin, err := fault.NatsServerBinary()
 	if err != nil {
 		return err
@@ -492,7 +495,11 @@ func (r *Runner) setup(ctx context.Context) error {
 }
 
 func (r *Runner) connectNats(name string) (*nats.Conn, error) {
-	url := r.proxy.URL()
+	return r.connectNatsURLs(name, []string{r.proxy.URL()})
+}
+
+func (r *Runner) connectNatsURLs(name string, urls []string) (*nats.Conn, error) {
+	url := strings.Join(urls, ",")
 	opts := []nats.Option{
 		nats.Name(name),
 		nats.Timeout(3 * time.Second),
