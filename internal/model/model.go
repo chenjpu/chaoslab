@@ -71,6 +71,8 @@ const (
 	LevelClusterTLSLeaf = "cluster-tls-leaf"
 	// LevelClusterGateway is the external Docker two-cluster gateway profile.
 	LevelClusterGateway = "cluster-gateway"
+	// LevelClusterGatewayFaults is the external Docker gateway cluster failover profile.
+	LevelClusterGatewayFaults = "cluster-gateway-faults"
 )
 
 // Call outcomes recorded in the ledger.
