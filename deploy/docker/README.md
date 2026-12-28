@@ -62,7 +62,18 @@ reconnects and verifies queue-group recovery, then applies `tc netem delay
 80ms 10ms loss 2%` on all three namespaces and verifies successful high-latency
 calls plus low-latency recovery after qdisc removal.
 
+`cluster-reload` edits the mounted host config (`--cluster-configs`), sends
+SIGHUP and verifies lowered `max_payload` rejects a 96 KiB request, then
+restores the original config and verifies the request succeeds:
+
+```sh
+go run ./cmd/chaos run --scenario cluster-reload --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 \
+  --cluster-containers chaoslab-nats-1,chaoslab-nats-2,chaoslab-nats-3 \
+  --cluster-configs deploy/docker/nats-1.conf,deploy/docker/nats-2.conf,deploy/docker/nats-3.conf
+```
+
 Still not wired into a cluster fault backend: route-port-only filtering,
-per-link netem, reload, lame-duck, ACL/auth, TLS/leaf/gateway and long soak.
+per-link netem, ACL/auth, TLS/leaf/gateway and long soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.

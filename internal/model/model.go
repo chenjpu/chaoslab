@@ -63,6 +63,8 @@ const (
 	// LevelClusterNetworkFaults is the external Docker cluster route-partition
 	// and netem profile.
 	LevelClusterNetworkFaults = "cluster-network-faults"
+	// LevelClusterReload is the external Docker cluster config reload profile.
+	LevelClusterReload = "cluster-reload"
 )
 
 // Call outcomes recorded in the ledger.
@@ -115,9 +117,12 @@ type Config struct {
 	// container name used by cluster-faults for node kill/stop/start.
 	ClusterContainers []string `json:"cluster_containers,omitempty"`
 	// ClusterNetContainers maps each ClusterURLs entry to a disposable
-	// network-namespace sidecar used by cluster-network-faults for iptables/tc.
+	// network-namespace sidecar used by cluster-network-faults for tc.
 	ClusterNetContainers []string `json:"cluster_net_containers,omitempty"`
-	OutDir               string   `json:"out_dir"`
+	// ClusterConfigs maps each ClusterURLs entry to its host-side nats.conf
+	// path used by cluster-reload to edit and SIGHUP-reload a node.
+	ClusterConfigs []string `json:"cluster_configs,omitempty"`
+	OutDir         string   `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the

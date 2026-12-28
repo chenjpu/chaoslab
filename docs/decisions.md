@@ -497,9 +497,17 @@ F-001/#13 这类 opening 窗口问题在随机 heavy 里命中率低；需要短
 
 **证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 3 节点）：`gofmt`、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`cluster-faults --seed 1` 122 calls（119 ok + 3 预期 `unavailable`），9 项检查全部通过，4 个故障窗口（replica kill/stop/lame-duck、primary stop），handlers 119/119，strict/lenient PASS、known-boundaries=0；`--seed 2` 122 calls PASS；`go run -race` 122 calls PASS（约 36–38s/次）。验证后已 `docker compose down -v` 清理。
 
+## ADR-CL-034 `cluster-reload` SIGHUP 配置重载场景（#25 续）
+
+**状态**：已采纳
+
+新增 `cluster-reload` 场景，验证 Docker 集群节点通过宿主机挂载的 `nats.conf` 编辑 + `docker kill --signal=HUP` 的运行时重载：新增 `model.Config.ClusterConfigs` 与 `--cluster-configs`（与 `--cluster-urls`/`--cluster-containers` 等长，仅 `cluster-reload` 使用）；场景默认 `duration=10s`、`workers=1`、`services=5`、`call_timeout=8s`、`settle=1s`、`FaultSet=[]`，拒绝非空 `--faults`/`--frame-faults`。流程：pinned node-1 客户端 96 KiB unary 基线成功 → 向 `nats-1.conf` 追加 `max_payload: 65536` 并 SIGHUP，断言日志出现 `Reloaded ... max_payload = 65536`、32 字节调用成功、96 KiB 调用以传输/资源错误拒绝（实测 NATS 关闭超限连接，返回 `unavailable: NATS connection closed`，记录 `max-payload` 故障窗口，oracle strict 允许 `resource_exhausted`/`unavailable`/`deadline_exceeded`/`data_loss`）→ 恢复原配置并 SIGHUP，新建 pinned 客户端验证 96 KiB 调用重新成功。defer 在异常路径恢复原配置并重载。
+
+**证据**（Windows Docker Engine 29.10.2 linux/amd64，Go 1.28rc1，`nats:2.15.4` 3 节点）：`gofmt`、`go vet ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 通过；`cluster-reload --seed 1` 4 calls（3 ok + 1 预期 max-payload 拒绝），3 项检查全部通过，1 个 `max-payload` 窗口，handlers 3/3，strict/lenient PASS、known-boundaries=0；`--seed 2` 与 `go run -race` 均 4 calls PASS；配置文件验证后恢复原内容，容器已 `docker compose down -v` 清理。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景与 `cluster-network-faults` 节点网络分区/netem 场景；仅 route 端口选择性过滤、定向单链路 netem、ACL/auth、配置重载、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景与 `cluster-reload` SIGHUP 配置重载场景；仅 route 端口选择性过滤、定向单链路 netem、ACL/auth、TLS、leaf/gateway、跨机 WAN 与长时 soak 尚未实现。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
