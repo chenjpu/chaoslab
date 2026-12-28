@@ -81,10 +81,10 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 | `cluster-faults` | 10s | 1 | 5 | 外部 Docker 集群故障（需 `--cluster-urls` 与 `--cluster-containers`）：replica 节点 kill/优雅 stop/lame-duck（SIGUSR2）/start 后重新加入 queue group，primary 节点优雅 stop 时 replicated 调用由 replica 接管、non-replicated 返回 `unavailable`，恢复后路由与 micro 对账 |
 | `cluster-network-faults` | 10s | 1 | 5 | 外部 Docker 集群网络故障（需 `--cluster-urls` 与 `--cluster-net-containers`）：node-2 网络断开隔离/恢复后的 queue-group 验证，以及全节点 `tc netem` 80ms±10ms/2% loss 延迟丢包与清理恢复 |
 | `cluster-reload` | 10s | 1 | 5 | 外部 Docker 集群配置重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：编辑宿主机配置 + SIGHUP 降低 `max_payload` 后 96 KiB 请求被拒绝、恢复配置后重新成功 |
-| `cluster-auth` | 10s | 1 | 5 | 外部 Docker 集群 ACL/auth 重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：limited 用户初始/重载 publish 权限、密码轮换 secret1→secret2，恢复配置后数据面仍成功 |
+| `cluster-auth` | 10s | 1 | 5 | 外部 Docker 集群 ACL/auth 重载（需 `--cluster-urls`/`--cluster-containers`/`--cluster-configs`）：limited 用户初始/重载 publish 权限、密码轮换 secret1→secret2、错误密码拒绝且不回显凭据、`nosub` 用户 response pool 订阅被拒映射 `permission_denied`，恢复配置后数据面仍成功 |
 | `cluster-tls-leaf` | 10s | 1 | 5 | TLS hub 集群 + leafnode 桥接（需 4 个 `tls://` URL 与 `--cluster-ca`）：hub 客户端经 leafnode 调用 leaf 独有服务、leaf-only 客户端调用 hub 服务、`$SRV.PING` 经 TLS monitor 校验 |
 | `cluster-gateway` | 10s | 1 | 5 | 两个独立 NATS cluster 通过 gateway 互联（需至少 4 个 URL，前 2 个为 A 集群、后 2 个为 B 集群）：A 客户端经 gateway 调用 B 独有服务、B 客户端调用 A 服务、`$SRV.PING` 校验 |
-| `cluster-tls-gateway` | 10s | 1 | 5 | mTLS 双集群 gateway（需 4 个 `tls://` URL 与 `--cluster-ca`/`--cluster-cert`/`--cluster-key`）：无客户端证书连接必须被拒；持证客户端经 TLS gateway 双向调用、`$SRV.PING` 校验 |
+| `cluster-tls-gateway` | 10s | 1 | 5 | mTLS 双集群 gateway（需 4 个 `tls://` URL 与 `--cluster-ca`/`--cluster-cert`/`--cluster-key`）：无客户端证书与不受信任 CA 连接必须被拒；持证客户端经 TLS gateway 双向调用、`$SRV.PING` 校验 |
 | `cluster-gateway-faults` | 10s | 1 | 5 | gateway 双集群节点故障（需 4 个 URL 与匹配容器）：B1/B2 分担 `/gw/GwEcho` queue group，kill B1 后由 B2 接管、重启后恢复分担与 micro discovery |
 | `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder 与 tbf 带宽限制，验证跨节点调用延迟与恢复 |
 | `cluster-leaf-faults` | 10s | 1 | 5 | TLS leafnode 故障（需 4 个 `tls://` URL、`--cluster-ca`、匹配容器）：kill leaf 后 leaf-only 调用不可用而 hub 正常，重启后恢复 hub→leaf 路由与 micro 发现 |

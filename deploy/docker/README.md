@@ -89,7 +89,9 @@ go run ./cmd/chaos run --scenario cluster-reload --seed 1 \
 `cluster-auth` uses the `limited` user in `nats-1.conf` (`no_auth_user:
 harness` keeps harness clients unauthenticated) to verify publish permissions
 and password rotation across SIGHUP reloads with the same `--cluster-configs`
-flags as `cluster-reload`.
+flags as `cluster-reload`. It also checks that a wrong password is rejected
+without echoing credentials and that the `nosub` user (no response-pool
+subscribe permission) fails `NewTransport` with `permission_denied`.
 
 TLS cluster + leafnode profile (generates ignored dev certs in `certs/`):
 
@@ -118,7 +120,8 @@ docker compose -f deploy/docker/docker-compose.tls-gateway.yml down -v
 ```
 
 The scenario first verifies that a connection with the CA but no client
-certificate is rejected, then mounts `/gw/GwEcho` on B1 and verifies mTLS
+certificate is rejected and that a client without the cluster CA fails server
+certificate verification, then mounts `/gw/GwEcho` on B1 and verifies mTLS
 gateway calls in both directions plus `$SRV.PING` through the monitor.
 
 Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
