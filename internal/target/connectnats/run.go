@@ -220,6 +220,9 @@ func (r *Runner) execute(ctx context.Context) error {
 	if r.cfg.Scenario == clusterTLSGatewayScenario {
 		return r.executeClusterTLSGateway(ctx)
 	}
+	if r.cfg.Scenario == clusterCertRotationScenario {
+		return r.executeClusterCertRotation(ctx)
+	}
 	if r.cfg.Scenario == clusterGatewayScenario {
 		return r.executeClusterGateway(ctx)
 	}

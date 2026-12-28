@@ -71,6 +71,8 @@ const (
 	LevelClusterTLSLeaf = "cluster-tls-leaf"
 	// LevelClusterTLSGateway is the external Docker mTLS two-cluster gateway profile.
 	LevelClusterTLSGateway = "cluster-tls-gateway"
+	// LevelClusterCertRotation is the external Docker TLS leaf-certificate rotation profile.
+	LevelClusterCertRotation = "cluster-cert-rotation"
 	// LevelClusterGateway is the external Docker two-cluster gateway profile.
 	LevelClusterGateway = "cluster-gateway"
 	// LevelClusterGatewayFaults is the external Docker gateway cluster failover profile.
