@@ -25,3 +25,25 @@ services:
     ports:
       - "14224:4222"
 
+  net-1:
+    image: nicolaka/netshoot:v0.13
+    container_name: chaoslab-net-1
+    command: ["sleep", "infinity"]
+    network_mode: "service:nats-1"
+    cap_add: ["NET_ADMIN", "NET_RAW"]
+    depends_on: [nats-1]
+  net-2:
+    image: nicolaka/netshoot:v0.13
+    container_name: chaoslab-net-2
+    command: ["sleep", "infinity"]
+    network_mode: "service:nats-2"
+    cap_add: ["NET_ADMIN", "NET_RAW"]
+    depends_on: [nats-2]
+  net-3:
+    image: nicolaka/netshoot:v0.13
+    container_name: chaoslab-net-3
+    command: ["sleep", "infinity"]
+    network_mode: "service:nats-3"
+    cap_add: ["NET_ADMIN", "NET_RAW"]
+    depends_on: [nats-3]
+

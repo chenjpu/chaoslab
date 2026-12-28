@@ -136,6 +136,19 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		clusterFaultCfg.CallTimeout != 8*time.Second || clusterFaultCfg.Settle != time.Second || len(clusterFaultCfg.FaultSet) != 0 {
 		t.Fatalf("unexpected cluster-faults defaults: %+v", clusterFaultCfg)
 	}
+	networkCfg, err := ResolveConfig(model.Config{
+		Scenario:             "cluster-network-faults",
+		Seed:                 1,
+		ClusterURLs:          []string{"nats://127.0.0.1:14222", "nats://127.0.0.1:14223", "nats://127.0.0.1:14224"},
+		ClusterNetContainers: []string{"chaoslab-net-1", "chaoslab-net-2", "chaoslab-net-3"},
+	})
+	if err != nil {
+		t.Fatalf("cluster-network-faults defaults: %v", err)
+	}
+	if networkCfg.Duration != 10*time.Second || networkCfg.Workers != 1 || networkCfg.Services != 5 ||
+		networkCfg.CallTimeout != 8*time.Second || networkCfg.Settle != time.Second || len(networkCfg.FaultSet) != 0 {
+		t.Fatalf("unexpected cluster-network-faults defaults: %+v", networkCfg)
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -181,8 +194,13 @@ func TestResolveConfigDefaultsAndValidation(t *testing.T) {
 		{"cluster-faults missing containers", model.Config{Scenario: "cluster-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}}},
 		{"cluster-faults length mismatch", model.Config{Scenario: "cluster-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterContainers: []string{"c1"}}},
 		{"cluster-faults extra faults", model.Config{Scenario: "cluster-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterContainers: []string{"c1", "c2"}, FaultSet: []string{"proxy-delay"}}},
+		{"cluster-network-faults missing net containers", model.Config{Scenario: "cluster-network-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}}},
+		{"cluster-network-faults length mismatch", model.Config{Scenario: "cluster-network-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterNetContainers: []string{"n1"}}},
+		{"cluster-network-faults containers arg", model.Config{Scenario: "cluster-network-faults", ClusterURLs: []string{"nats://127.0.0.1:4222", "nats://127.0.0.1:4223"}, ClusterNetContainers: []string{"n1", "n2"}, ClusterContainers: []string{"c1", "c2"}}},
+		{"cluster-smoke net containers", model.Config{Scenario: "cluster-smoke", ClusterURLs: []string{"nats://127.0.0.1:4222"}, ClusterNetContainers: []string{"n1"}}},
 		{"local scenario cluster urls", model.Config{Scenario: "burst", ClusterURLs: []string{"nats://127.0.0.1:4222"}}},
 		{"local scenario cluster containers", model.Config{Scenario: "burst", ClusterContainers: []string{"c1"}}},
+		{"local scenario cluster net containers", model.Config{Scenario: "burst", ClusterNetContainers: []string{"n1"}}},
 	} {
 		if _, err := ResolveConfig(tc.cfg); err == nil {
 			t.Errorf("%s: expected error", tc.name)

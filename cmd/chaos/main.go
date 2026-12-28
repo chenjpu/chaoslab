@@ -39,7 +39,7 @@ Usage:
   chaos run [flags]
 
 Run flags:
-  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults (default "light")
+  --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults (default "light")
   --seed           deterministic seed (default 1)
   --duration       load duration, for example 30s (default: profile)
   --workers        concurrent load workers (default: profile)
@@ -52,6 +52,7 @@ Run flags:
   --frame-faults   semicolon-separated frame-level rules (direction/action/frames/procedures/methods/streams/arm_at/delay/chunk/count)
   --cluster-urls   comma-separated external NATS cluster URLs for cluster-smoke/cluster-faults (skips local nats-server/proxy)
   --cluster-containers  comma-separated disposable Docker container names matching --cluster-urls for cluster-faults
+  --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -108,6 +109,7 @@ func list() {
 	fmt.Println("  compound-faults targeted overlapping fault profiles (delay+client-cancel, flap+service-shutdown, bandwidth+client-restart) with recorded overlap graph; default 10s, 2 workers, 5 services")
 	fmt.Println("  cluster-smoke external NATS cluster connectivity, cross-node routing, queue-group distribution, and micro PING/INFO/STATS consistency; requires --cluster-urls")
 	fmt.Println("  cluster-faults Docker cluster node kill/stop/restart and primary/replica failover validation; requires --cluster-urls and --cluster-containers")
+	fmt.Println("  cluster-network-faults Docker cluster route partition (iptables) and netem latency/loss via sidecar namespaces; requires --cluster-urls and --cluster-net-containers")
 	fmt.Println()
 	fmt.Println("Faults:")
 	fmt.Println("  proxy-delay       75ms one-way delay plus up to 50ms seeded jitter in both directions")
@@ -141,6 +143,7 @@ func runScenario(args []string) int {
 	frameFaultSpec := fs.String("frame-faults", "", "semicolon-separated frame fault rules")
 	clusterURLsSpec := fs.String("cluster-urls", "", "comma-separated external NATS cluster URLs for cluster-smoke/cluster-faults")
 	clusterContainersSpec := fs.String("cluster-containers", "", "comma-separated disposable Docker container names for cluster-faults")
+	clusterNetContainersSpec := fs.String("cluster-net-containers", "", "comma-separated network-namespace sidecar names for cluster-network-faults")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -170,6 +173,11 @@ func runScenario(args []string) int {
 		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
 		return 2
 	}
+	clusterNetContainers, err := parseClusterContainers(*clusterNetContainersSpec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: %v\n", err)
+		return 2
+	}
 	cfg := model.Config{
 		Scenario:              *scenario,
 		Seed:                  *seed,
@@ -184,6 +192,7 @@ func runScenario(args []string) int {
 		FrameFaults:           frameFaults,
 		ClusterURLs:           clusterURLs,
 		ClusterContainers:     clusterContainers,
+		ClusterNetContainers:  clusterNetContainers,
 		OutDir:                *outDir,
 	}
 

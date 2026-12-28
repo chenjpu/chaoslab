@@ -43,7 +43,24 @@ primary container (non-replicated calls become `unavailable`, replicated calls
 fail over to the replica, restart restores routing and micro discovery). Each
 down/restart period is recorded as an `nats-kill`/`nats-stop` fault window.
 
-Still not wired into a cluster fault backend: route partition, netem, reload,
-lame-duck, ACL/auth, TLS/leaf/gateway and long soak. Run destructive tests only
-against disposable local containers, never against a shared context such as
-`sys.dev` or `veas.dev`.
+The compose file also starts `chaoslab-net-1/2/3` (`nicolaka/netshoot:v0.13`)
+sidecars that share each NATS node's network namespace and provide `tc` for
+`cluster-network-faults`:
+
+```sh
+go run ./cmd/chaos run --scenario cluster-network-faults --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 \
+  --cluster-net-containers chaoslab-net-1,chaoslab-net-2,chaoslab-net-3
+```
+
+`cluster-network-faults` disconnects node-2 from the Docker network to
+exercise route/client isolation (clean deadline/unavailable errors on stale
+queue selection, zero replica traffic, non-replicated node-1 calls succeed),
+reconnects and verifies queue-group recovery, then applies `tc netem delay
+80ms 10ms loss 2%` on all three namespaces and verifies successful high-latency
+calls plus low-latency recovery after qdisc removal.
+
+Still not wired into a cluster fault backend: route-port-only filtering,
+per-link netem, reload, lame-duck, ACL/auth, TLS/leaf/gateway and long soak.
+Run destructive tests only against disposable local containers, never against a
+shared context such as `sys.dev` or `veas.dev`.
