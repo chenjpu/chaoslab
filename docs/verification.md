@@ -56,7 +56,9 @@ go test -race ./... -count=1
 | --- | --- | --- |
 | 默认版本 | `nats:2.15.4` | 上表全部集群/故障/TLS/gateway/轮换场景 |
 | 旧版本 A | `NATS_IMAGE=nats:2.11.17-alpine` | `cluster-smoke` 72 calls PASS；`cluster-tls-leaf` 16 calls PASS（ADR-CL-046） |
-| 旧版本 B | `NATS_IMAGE=nats:2.10.22` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 12 calls PASS（ADR-CL-051） |
+| 旧版本 B | `NATS_IMAGE=nats:2.10.22` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls PASS（ADR-CL-051/057） |
+| 新版本 C | `NATS_IMAGE=nats:2.12.15` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls PASS（ADR-CL-058） |
+| 旧版本 D | `NATS_IMAGE=nats:2.9.25` | `cluster-smoke` 72、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 PASS；`cluster-tls-leaf` FAIL（2.9 leafnode loop：单 leaf 连接同 cluster 3 个 remote 触发 `Loop detected`，版本边界，ADR-CL-058） |
 | 受限资源 | `docker-compose.yml` + `docker-compose.resources.yml`（`mem_limit: 64m`、`cpus: 0.25`、`pids_limit: 64`、`nofile 1024/1024`） | `cluster-smoke` 72 calls PASS，`docker inspect` 确认限制生效（ADR-CL-051） |
 | 更严格资源矩阵 | `docker-compose.strict.yml`（`STRICT_MEM_LIMIT`/`STRICT_CPUS`/`STRICT_PIDS_LIMIT`/`STRICT_NOFILE`） | 32m/0.1CPU/32pids/64nofile PASS；6m 内存、8 pids、32 nofile、0.01 CPU 各自 `cluster-smoke` 72 calls PASS；4 pids 启动失败（Go runtime 线程创建失败 exit 2）；8/16 nofile 容器 init 失败 `too many open files`；Docker 最小内存 6MB 下未触发 OOM kill（ADR-CL-054） |
 | 信号 | Linux/WSL `TestNatsProcessSignalsGracefulExit`；chaoslab 对 SIGTERM/SIGINT 处理 | nats-server 接收 SIGTERM/SIGINT 后退出且端口释放；chaoslab `soak` 运行中收到 SIGTERM/SIGINT 后正常收尾并写出完整 artifacts、exit 0、teardown-complete；Windows 无进程信号投递能力，测试跳过（ADR-CL-054） |
@@ -73,6 +75,6 @@ go test -race ./... -count=1
 - **仅 route 端口选择性过滤**：当前覆盖节点级网络隔离与接口级定向 netem/带宽；NATS 双栈与已建立 route 连接使 route-port-only 过滤不稳定，作为已知边界保留。
 - **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败与 6m 内存/8 pids/32 nofile/0.01 CPU 正常路径；Docker 最小内存 6MB 下未触发 OOM kill，更重负载的 OOM/CPU 饥饿失败语义未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
-- **其他 NATS 版本**：仅验证 2.10.22、2.11.17、2.15.4；2.9/2.12+ 等版本及其 `headers`/`max_payload` 差异未验证。
+- **其他 NATS 版本**：已验证 2.9.25、2.10.22、2.11.17、2.12.15、2.15.4；2.8/2.13/2.14 等版本及其 `headers`/`max_payload` 差异未验证；2.9.25 的 `cluster-tls-leaf` 因 leafnode loop 检测失败已记录为版本边界。
 - **2h 以上 soak**：30m（内存账本与流式账本）与 2h 有界内存流式 soak 已通过；更长时长未验证。
 - **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary（需要端到端保证时使用 JetStream/幂等键）。
