@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/chenjpu/chaoslab/internal/engine"
 	"github.com/chenjpu/chaoslab/internal/fault"
@@ -57,6 +58,7 @@ Run flags:
   --cluster-ca  host CA bundle path for TLS cluster URLs (cluster-tls-leaf, cluster-leaf-faults, cluster-tls-gateway)
   --cluster-cert  host client certificate path for mTLS cluster URLs (cluster-tls-gateway)
   --cluster-key   host client private key path for mTLS cluster URLs (cluster-tls-gateway)
+  --stream-ledger  evaluate calls.jsonl incrementally instead of retaining the full call ledger in memory (soak defaults on)
   --out            artifact directory (default "artifacts/<scenario>-seed<seed>-<UTC time>")
 
 Faults:
@@ -162,6 +164,7 @@ func runScenario(args []string) int {
 	clusterCA := fs.String("cluster-ca", "", "host CA bundle path for TLS cluster URLs")
 	clusterCert := fs.String("cluster-cert", "", "host client certificate path for mTLS cluster URLs")
 	clusterKey := fs.String("cluster-key", "", "host client private key path for mTLS cluster URLs")
+	streamLedger := fs.Bool("stream-ledger", false, "evaluate calls.jsonl incrementally instead of retaining the call ledger in memory")
 	outDir := fs.String("out", "", "artifact directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -220,10 +223,11 @@ func runScenario(args []string) int {
 		ClusterCA:             *clusterCA,
 		ClusterCert:           *clusterCert,
 		ClusterKey:            *clusterKey,
+		StreamLedger:          *streamLedger,
 		OutDir:                *outDir,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	summary, runErr := engine.Run(ctx, cfg)
 	if summary.Config.OutDir != "" {

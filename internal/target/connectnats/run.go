@@ -91,16 +91,29 @@ func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
 	}
 	r.waitGoroutines(baseline.Goroutines, 2*time.Second)
 	r.setPhase("finished")
-	calls := r.snapshotCalls()
+	var calls []model.CallRecord
+	var outcomes map[string]int
+	var callCount int
+	var cancels []model.CancelCheck
+	if r.cfg.StreamLedger {
+		callCount = int(r.ledgerRows.Load())
+		outcomes = r.snapshotOutcomes()
+		cancels, runErr = r.cancelChecksStream()
+		if runErr != nil {
+			runErr = fmt.Errorf("cancel checks from calls.jsonl: %w", runErr)
+		}
+	} else {
+		calls = r.snapshotCalls()
+		outcomes = make(map[string]int)
+		for _, call := range calls {
+			outcomes[call.Outcome]++
+		}
+		callCount = len(calls)
+		cancels = r.cancelChecks(calls)
+	}
 	faults := r.snapshotFaults()
 	checks := r.snapshotChecks()
-	outcomes := make(map[string]int)
-	for _, call := range calls {
-		outcomes[call.Outcome]++
-	}
-	callCount := len(calls)
-
-	report := oracle.EvaluateObserved(oracle.Input{
+	input := oracle.Input{
 		Calls:                 calls,
 		Faults:                faults,
 		MicroChecks:           checks,
@@ -109,8 +122,18 @@ func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
 		DrainWindow:           r.cfg.DrainWindow,
 		ConnectionDrainWindow: r.cfg.ConnectionDrainWindow,
 		Handlers:              r.handlersEnd,
-		Cancels:               r.cancelChecks(calls),
-	})
+		Cancels:               cancels,
+	}
+	var report model.OracleReport
+	if r.cfg.StreamLedger {
+		var evalErr error
+		report, evalErr = oracle.EvaluateObservedStream(input, r.streamStoredCalls)
+		if evalErr != nil && runErr == nil {
+			runErr = fmt.Errorf("evaluate streamed calls: %w", evalErr)
+		}
+	} else {
+		report = oracle.EvaluateObserved(input)
+	}
 	if checks == nil {
 		checks = make([]model.MicroCheck, 0)
 	}

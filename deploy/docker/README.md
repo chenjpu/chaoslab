@@ -40,6 +40,23 @@ docker compose -f deploy/docker/docker-compose.yml \
   -f deploy/docker/docker-compose.resources.yml down -v
 ```
 
+`docker-compose.strict.yml` parameterizes stricter failure limits via
+`STRICT_MEM_LIMIT`, `STRICT_CPUS`, `STRICT_PIDS_LIMIT`, and `STRICT_NOFILE`
+(defaults `32m`/`0.1`/`32`/`64`). Verified matrix (cluster-smoke, 72 calls):
+
+| Case | Limits | Result |
+| --- | --- | --- |
+| strict combined | 32m / 0.1 CPU / 32 pids / 64 nofile | PASS |
+| tight memory | 6m (Docker minimum) / 0.25 / 64 / 1024 | PASS |
+| tight pids | 64m / 0.25 / 8 pids / 1024 | PASS |
+| pids exhaustion | 64m / 0.25 / 4 pids / 1024 | FAIL startup: Go runtime cannot create thread, container exits (2) |
+| tight nofile | 64m / 0.25 / 64 / 32 nofile | PASS |
+| nofile exhaustion | 64m / 0.25 / 64 / 8 or 16 nofile | FAIL container init: `too many open files` (runc) |
+| CPU starvation | 64m / 0.01 CPU / 64 / 1024 | PASS, wall 4.9s vs 3.6s baseline |
+
+Docker rejects memory below 6MB, so an OOM-kill case was not triggered via
+compose; heavier OOM pressure remains unverified.
+
 Start and stop:
 
 ```sh

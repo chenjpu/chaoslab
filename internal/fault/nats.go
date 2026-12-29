@@ -274,6 +274,30 @@ func (p *NatsProcess) Running() bool {
 	return p.cmd != nil
 }
 
+// Signal sends an OS signal to the running nats-server process. It is used by
+// signal-handling tests on platforms that support process signals.
+func (p *NatsProcess) Signal(sig os.Signal) error {
+	p.mu.Lock()
+	cmd := p.cmd
+	p.mu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return errors.New("nats: process is not running")
+	}
+	return cmd.Process.Signal(sig)
+}
+
+// Wait waits for the current process to exit, up to timeout. It is idempotent
+// when the process is already stopped.
+func (p *NatsProcess) Wait(timeout time.Duration) error {
+	p.mu.Lock()
+	done := p.done
+	p.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	return waitDone(done, timeout, "wait")
+}
+
 func waitDone(done <-chan struct{}, timeout time.Duration, what string) error {
 	if done == nil {
 		return nil
