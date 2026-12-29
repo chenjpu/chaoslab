@@ -25,7 +25,8 @@ go test -race ./... -count=1
 | 默认 5m heavy seed1 | `go run ./cmd/chaos run --scenario heavy --seed 1` | 242229 calls（194615 ok + 47614 error），13 故障窗口，handlers 212702/212702，strict/lenient PASS，known-boundaries=1（`connection-loss-handshake-frame`），heap 2,165,152 vs baseline 713,800，goroutines 3→3，fds 12→12，wall 306.8s（ADR-CL-047） |
 | 默认 5m heavy seed2 | `go run ./cmd/chaos run --scenario heavy --seed 2` | 258408 calls（214204 ok + 44204 error），13 故障窗口，handlers 234167/234167，strict/lenient PASS，known-boundaries=0，heap 2,265,776 vs baseline 708,192，goroutines 3→3，fds 12→12，wall 305.5s（ADR-CL-047） |
 | 30m soak（内存账本） | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30m` | 583264 calls（574887 ok + 8377 error），180 个故障窗口（4 类各 45），handlers 574963/574963，strict/lenient PASS，known-boundaries=0；182 个采样点；NATS 连接 4、订阅 19 稳定，live max 8，handlers active max 3；周期 heap 峰值 2.09GB 为 harness 账本成本，释放后 final heap 1,852,784 vs baseline 709,448（+1.14MB），goroutines 3→3，fds 12→12；`soak-recovery`/`soak-resource-drift` 通过（ADR-CL-048） |
-| 流式账本 soak 30s | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30s`（soak 默认 `stream_ledger=true`） | 9603 calls PASS；`soak-samples.json` in-run heap 峰值 2.26MB、final 样本 1.83MB（同规模内存账本版本约 23.8MB；仅流式账本未关按流表时 12.96MB），goroutines 52→44、fds 26→26、NATS 连接 4/订阅 19 不变；oracle 与内存路径等价（ADR-CL-053/055；2h 结果见下） |
+| 流式账本 soak 30s | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30s`（soak 默认 `stream_ledger=true`） | 9603 calls PASS；`soak-samples.json` in-run heap 峰值 2.26MB、final 样本 1.83MB（同规模内存账本版本约 23.8MB；仅流式账本未关按流表时 12.96MB），goroutines 52→44、fds 26→26、NATS 连接 4/订阅 19 不变；oracle 与内存路径等价（ADR-CL-053/055） |
+| 2h 流式账本 soak | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 2h`（Linux/WSL，main d592330） | 2,329,504 calls（2,294,997 ok + 34,507 error），720 故障窗口（4 类各 180），handlers 2,295,277/2,295,277，wall 7246.1s；722 采样点，in-run heap 峰值 **7.18MB**、final 样本 4.48MB（首跑未关按流表时 2.94GB），goroutines 42..78、fds 14..34、NATS 连接/订阅始终 4/19，live max 9，handlers active max 4；`soak-recovery`/`soak-resource-drift` 通过；oracle 重评 strict/lenient PASS、known-boundaries=1（`connection-loss-client-stream-tail`，`/svc01/Collect` 在 proxy-flap 下尾部请求帧丢失，响应仅前缀）；teardown heap 增长 2.03MB、goroutines 3→3、fds 12→12（ADR-CL-056） |
 | 定向场景 | `opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults` | 各场景 seed1/seed2 与 `-race` 通过，预期错误码/资源归零/micro 对账断言见对应 ADR-CL-006～043、045 |
 
 30m soak 中 in-run heap 样本包含内存账本（58 万条调用），不是被测库泄漏；最终资源判定在 `releaseRunState` 释放账本与 proxy milestone 后进行。
@@ -74,4 +75,5 @@ go test -race ./... -count=1
 - **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败与 6m 内存/8 pids/32 nofile/0.01 CPU 正常路径；Docker 最小内存 6MB 下未触发 OOM kill，更重负载的 OOM/CPU 饥饿失败语义未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
 - **其他 NATS 版本**：仅验证 2.10.22、2.11.17、2.15.4；2.9/2.12+ 等版本及其 `headers`/`max_payload` 差异未验证。
-- **2h+ soak**：30m（内存账本与流式账本）已通过；2h 流式账本运行状态在完成后记录，更长时间未验证。
+- **2h 以上 soak**：30m（内存账本与流式账本）与 2h 有界内存流式 soak 已通过；更长时长未验证。
+- **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary（需要端到端保证时使用 JetStream/幂等键）。
