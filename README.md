@@ -286,4 +286,6 @@ go test -race ./...
 
 单元测试覆盖：`rng` 确定性与同 seed 重放自测、代理延迟/断链/恢复、oracle strict/lenient 差异与 fixture 矩阵（重叠故障允许码并集、hang/panic/协议违规、资源阈值 8/32/64 MiB/256 MiB 校准）、配置解析与拓扑确定性、micro 配置 map 隔离、artifact schema 版本落盘与 `Close` 幂等。端到端运行需要本地 `nats-server` 二进制，未放进 `go test ./...`。
 
+完整验证矩阵（本地/长时/集群/版本/受限资源）、实测数字与明确未验证边界见 [docs/verification.md](docs/verification.md)。
+
 设计取舍与限制见 [`docs/decisions.md`](docs/decisions.md)。
