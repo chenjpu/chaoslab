@@ -344,6 +344,40 @@ func (c *boundaryClassifier) classifyHandler(active model.HandlerObservation) bo
 	return true
 }
 
+// classifyClientStreamTailLoss recognizes a successful client-streaming call
+// whose response digest differs under a connection-loss fault. Core NATS is
+// at-most-once and close-send carries no sequence number, so trailing request
+// frames can be lost while open (with an embedded first message) and close-send
+// arrive; the server then answers the received prefix without any observable
+// sequence gap. This is a transport boundary, not a framing/ordering defect.
+func (c *boundaryClassifier) classifyClientStreamTailLoss(call model.CallRecord) bool {
+	if c == nil || call.Outcome != model.OutcomeOK || call.Shape != model.ShapeClient {
+		return false
+	}
+	if call.ReceivedMessage != call.ExpectedMessage {
+		return false
+	}
+	faults, ok := c.connectionLossFaults(call)
+	if !ok {
+		return false
+	}
+	key := "client-tail|" + call.ID
+	if !c.seen[key] {
+		c.seen[key] = true
+		c.add(model.BoundaryRecord{
+			Kind:       "connection-loss-client-stream-tail",
+			Side:       "client",
+			Procedure:  call.Procedure,
+			StreamID:   call.StreamID,
+			CallID:     call.ID,
+			ClientCode: "ok",
+			Faults:     faults,
+			Reason:     "connection loss dropped trailing client-stream request frames while close-send arrived; server answered the received prefix (at-most-once tail truncation)",
+		})
+	}
+	return true
+}
+
 func evaluateCancelCalls(cancels []model.CancelCheck, calls []model.CallRecord, addBoth func(model.Violation)) {
 	byCall := make(map[string]model.CancelCheck, len(cancels))
 	for _, check := range cancels {
@@ -505,11 +539,13 @@ func evaluateCall(
 			addBoth(v)
 		}
 		if call.DigestReceived == "" || call.DigestReceived != call.DigestExpected {
-			v := base
-			v.Rule = "success-content-digest"
-			v.Message = "successful call payload, count, or order did not match the expected digest"
-			v.Fields = map[string]any{"expected": call.DigestExpected, "got": call.DigestReceived}
-			addBoth(v)
+			if !classifier.classifyClientStreamTailLoss(call) {
+				v := base
+				v.Rule = "success-content-digest"
+				v.Message = "successful call payload, count, or order did not match the expected digest"
+				v.Fields = map[string]any{"expected": call.DigestExpected, "got": call.DigestReceived}
+				addBoth(v)
+			}
 		}
 		if call.MetaHeaderGot != call.Nonce {
 			v := base

@@ -892,3 +892,65 @@ func TestEvaluateObservedStreamMatchesSlice(t *testing.T) {
 		t.Fatalf("known boundaries = %+v, want live + handler + handshake", got.KnownBoundaries)
 	}
 }
+
+func TestClientStreamConnectionLossTailTruncationBoundary(t *testing.T) {
+	t0 := baseTime()
+	call := okCall(t0.Add(50 * time.Millisecond))
+	call.ID = "call-client-tail"
+	call.Shape = model.ShapeClient
+	call.Procedure = "/svc01/Collect"
+	call.StreamID = "stream-client-tail"
+	call.StreamCount = 4
+	call.SentMessages = 4
+	call.MetaTrailerGot = "tr:call-client-tail"
+	call.DigestExpected = "sha256:expected"
+	call.DigestReceived = "sha256:prefix-only"
+	call.EndedAt = t0.Add(150 * time.Millisecond)
+	faults := []model.FaultWindow{{
+		ID: "fault-628-proxy-flap", Kind: "proxy-flap",
+		StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	report := Evaluate(Input{
+		Calls:                 []model.CallRecord{call},
+		Faults:                faults,
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+		Baseline:              model.ResourceSnapshot{Goroutines: 5},
+		Final:                 model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.Strict) != 0 || len(report.Lenient) != 0 {
+		t.Fatalf("tail truncation reported as violation: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+	if len(report.KnownBoundaries) != 1 || report.KnownBoundaries[0].Kind != "connection-loss-client-stream-tail" {
+		t.Fatalf("known boundaries = %+v, want client-stream tail boundary", report.KnownBoundaries)
+	}
+
+	// The same digest mismatch outside a connection-loss window remains a
+	// real success-content violation.
+	outside := call
+	outside.StartedAt = t0.Add(5 * time.Second)
+	outside.EndedAt = t0.Add(5*time.Second + 100*time.Millisecond)
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{outside},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Strict, "success-content-digest") != 1 {
+		t.Fatalf("out-of-window digest mismatch misclassified: boundaries=%+v strict=%v", report.KnownBoundaries, report.Strict)
+	}
+
+	// A unary digest mismatch during the fault window is still a real failure.
+	unary := call
+	unary.ID = "call-unary-digest"
+	unary.Shape = model.ShapeUnary
+	report = Evaluate(Input{
+		Calls:    []model.CallRecord{unary},
+		Faults:   faults,
+		Baseline: model.ResourceSnapshot{Goroutines: 5},
+		Final:    model.ResourceSnapshot{Goroutines: 5},
+	})
+	if len(report.KnownBoundaries) != 0 || countRule(report.Strict, "success-content-digest") != 1 {
+		t.Fatalf("unary digest mismatch misclassified: boundaries=%+v strict=%v", report.KnownBoundaries, report.Strict)
+	}
+}
