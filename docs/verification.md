@@ -1,0 +1,74 @@
+# chaoslab 验证矩阵与未验证边界
+
+本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～052），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
+
+## 1. 基础门禁
+
+在 `chaoslab` 目录：
+
+```sh
+gofmt -l <changed files>        # 仓库在 Windows 检出为 CRLF，只要求改动的 Go 文件格式化
+go vet ./...
+go test ./... -count=1
+go test -race ./... -count=1
+```
+
+- Windows 与 Linux/WSL（Go 1.27.3 linux/amd64）均执行过 `go vet`、`go test`、`go test -race`，通过（2026-12-28/29，main 7042785）。
+- 端到端场景需要本地 `nats-server` 二进制（`CHAOS_NATS_SERVER` 或 `bin/nats-server`），不在 `go test ./...` 中自动运行。
+- 复现 finding 用 `CHAOSLAB_REPRO=1 go test ./repro/<dir> -count=1`。
+
+## 2. 本地进程 / 负载 / 长时验证
+
+| 验证项 | 命令（省略 `--out` 时自动生成 artifacts 目录） | 实测结果（Linux/WSL，nats-server v2.15.4） |
+| --- | --- | --- |
+| 快速冒烟 | `go run ./cmd/chaos run --scenario smoke --seed 1` | 通过；`light`/`heavy` 默认故障场景通过（历史证据见 ADR 账本） |
+| 默认 5m heavy seed1 | `go run ./cmd/chaos run --scenario heavy --seed 1` | 242229 calls（194615 ok + 47614 error），13 故障窗口，handlers 212702/212702，strict/lenient PASS，known-boundaries=1（`connection-loss-handshake-frame`），heap 2,165,152 vs baseline 713,800，goroutines 3→3，fds 12→12，wall 306.8s（ADR-CL-047） |
+| 默认 5m heavy seed2 | `go run ./cmd/chaos run --scenario heavy --seed 2` | 258408 calls（214204 ok + 44204 error），13 故障窗口，handlers 234167/234167，strict/lenient PASS，known-boundaries=0，heap 2,265,776 vs baseline 708,192，goroutines 3→3，fds 12→12，wall 305.5s（ADR-CL-047） |
+| 30m soak | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30m` | 583264 calls（574887 ok + 8377 error），180 个故障窗口（4 类各 45），handlers 574963/574963，strict/lenient PASS，known-boundaries=0；182 个采样点；NATS 连接 4、订阅 19 稳定，live max 8，handlers active max 3；周期 heap 峰值 2.09GB 为 harness 账本成本，释放后 final heap 1,852,784 vs baseline 709,448（+1.14MB），goroutines 3→3，fds 12→12；`soak-recovery`/`soak-resource-drift` 通过（ADR-CL-048） |
+| 定向场景 | `opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults` | 各场景 seed1/seed2 与 `-race` 通过，预期错误码/资源归零/micro 对账断言见对应 ADR-CL-006～043、045 |
+
+30m soak 中 in-run heap 样本包含内存账本（58 万条调用），不是被测库泄漏；最终资源判定在 `releaseRunState` 释放账本与 proxy milestone 后进行。
+
+## 3. Docker 集群 / 网络 / 安全验证
+
+所有 compose 位于 `deploy/docker/`，默认 `nats:2.15.4`；使用本地一次性容器后执行 `docker compose ... down -v`。证书由 `deploy/docker/gen-certs.ps1` 生成到被 gitignore 的 `deploy/docker/certs/`。
+
+| 场景 | 拓扑与关键参数 | 实测结果 |
+| --- | --- | --- |
+| `cluster-smoke` | `docker-compose.yml`，`--cluster-urls nats://127.0.0.1:14222,14223,14224` | 72 calls PASS；跨节点四形状、queue-group 分布、micro PING/INFO/STATS 与 metrics 对账（ADR-CL-030） |
+| `cluster-faults` | 同上 + `--cluster-containers chaoslab-nats-1,2,3` | 122 calls PASS；replica kill/graceful stop/lame-duck、primary graceful stop 接管与恢复（ADR-CL-031/033/035） |
+| `cluster-network-faults` | 同上 + `--cluster-net-containers chaoslab-net-1,2,3` | 40 calls PASS；node-2 网络断开/恢复、`tc netem delay 80ms 10ms loss 2%`（ADR-CL-032） |
+| `cluster-link-faults` | 同上 + sidecars | 18 calls PASS；仅 node-2 定向 `netem delay 60ms 10ms loss 2% reorder 10%`（116.3ms）与 `tbf 128kbit`（1310.7ms），清理恢复（ADR-CL-041） |
+| `cluster-reload` | 同上 + `--cluster-configs deploy/docker/nats-{1,2,3}.conf` | 4 calls PASS；SIGHUP 降 `max_payload` 拒绝 96KiB，恢复后成功（ADR-CL-034） |
+| `cluster-auth` | 同上 + `--cluster-configs` | 6 项 cluster-check 全通过（seed1/seed2）；limited publish 权限、SIGHUP 重载、密码轮换、错误密码脱敏、`nosub` response-pool 拒绝映射 `permission_denied`、恢复数据面（ADR-CL-035/049） |
+| `cluster-tls-leaf` | `docker-compose.tls-leaf.yml`，4 个 `tls://` URL + `--cluster-ca` | 16 calls PASS；TLS hub+leaf 双向路由、TLS monitor、`$SRV.PING`（ADR-CL-036） |
+| `cluster-leaf-faults` | 同上 + `--cluster-containers chaoslab-tls-nats-1,2,3,chaoslab-tls-leaf` | 20 calls PASS；kill leaf 后 leaf-only `unavailable`、hub 正常，重启恢复（ADR-CL-041） |
+| `cluster-gateway` | `docker-compose.gateway.yml`，4 个 URL（A/B 各 2） | 16 calls PASS；A→B 独有 `/gw/GwEcho`、B→A service0、micro PING（ADR-CL-037） |
+| `cluster-gateway-faults` | 同上 + 4 个 `--cluster-containers chaoslab-gw-a1,a2,b1,b2` | 40 calls PASS；B1/B2 分担、kill B1 接管、重启恢复（ADR-CL-038） |
+| `cluster-tls-gateway` | `docker-compose.tls-gateway.yml`，4 个 `tls://` URL + `--cluster-ca/--cluster-cert/--cluster-key` | 16 calls PASS（seed1/seed2）；无客户端证书与无 CA 连接被拒、mTLS 双向 gateway、micro PING/STATS（ADR-CL-044/049） |
+| `cluster-cert-rotation` | 同上 + 4 个 gateway 容器名；要求 `ca.key` 在 CA 同目录 | 12 calls PASS（seed1/seed2）；同 CA 签发新 server/client 叶证书 + SIGHUP，A1/B1 呈现新序列号，轮换后双向调用与 micro 发现成功，结束恢复原证书（hash 一致，ADR-CL-050） |
+
+## 4. 版本矩阵与受限资源
+
+| 维度 | 配置 | 实测结果 |
+| --- | --- | --- |
+| 默认版本 | `nats:2.15.4` | 上表全部集群/故障/TLS/gateway/轮换场景 |
+| 旧版本 A | `NATS_IMAGE=nats:2.11.17-alpine` | `cluster-smoke` 72 calls PASS；`cluster-tls-leaf` 16 calls PASS（ADR-CL-046） |
+| 旧版本 B | `NATS_IMAGE=nats:2.10.22` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 12 calls PASS（ADR-CL-051） |
+| 受限资源 | `docker-compose.yml` + `docker-compose.resources.yml`（`mem_limit: 64m`、`cpus: 0.25`、`pids_limit: 64`、`nofile 1024/1024`） | `cluster-smoke` 72 calls PASS，`docker inspect` 确认限制生效（ADR-CL-051） |
+
+## 5. 已知 finding 状态
+
+当前 `docs/findings/` 共 9 条：7 条 bug（F-001/F-002/F-003/F-006/F-007/F-008/F-009，均已修复并有最小复现）与 2 条 hardening（F-004/F-005，已修复）。后续运行中确认的行为边界（如连接丢失残留、握手/响应帧丢失、ACL publish 拒绝在 NATS 侧异步表现等）按 `known-boundary` 记录，不重复登记为 finding；分类标准见 [findings/README.md](findings/README.md)。
+
+## 6. 未验证边界
+
+以下项目未在 `chaoslab` 实际验证，不得写成已验证：
+
+- **跨主机 WAN**：本地单机 Docker 不等价；需要多主机或独立网络 namespace 与真实链路延迟/丢包。
+- **仅 route 端口选择性过滤**：当前覆盖节点级网络隔离与接口级定向 netem/带宽；NATS 双栈与已建立 route 连接使 route-port-only 过滤不稳定，作为已知边界保留。
+- **CA 根证书轮换**：已覆盖同一 CA 下叶证书轮换；CA 根轮换需要同步更新所有节点与客户端 RootCAs，尚未实现。
+- **更严格进程资源失败边界**：已做 64m/0.25CPU/64pids/1024nofile 正常冒烟；OOM、fd 耗尽、CPU 饥饿等失败语义未做矩阵。
+- **SIGTERM/SIGINT 平台专项**：Linux 下 `nats-stop` graceful 已在 5m heavy/30m soak 相关运行中验证，Windows 为 Kill fallback；对 harness/进程签名信号退出的系统矩阵未单独做。
+- **其他 NATS 版本**：仅验证 2.10.22、2.11.17、2.15.4；2.9/2.12+ 等版本及其 `headers`/`max_payload` 差异未验证。
+- **2h+ soak**：30m 已通过；更长时间与账本流式化未做（30m 时 in-run 账本峰值约 2.1GB）。

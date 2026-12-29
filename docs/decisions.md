@@ -666,9 +666,15 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **受限资源冒烟**：新增 `deploy/docker/docker-compose.resources.yml` 覆盖（3 个 NATS 节点 `mem_limit: 64m`、`cpus: 0.25`、`pids_limit: 64`、`nofile 1024/1024`）；`docker compose -f docker-compose.yml -f docker-compose.resources.yml up -d` 后 `docker inspect` 确认限制生效，`cluster-smoke --seed 1` 72 calls strict/lenient PASS。更深/更紧的资源边界（OOM、fd 耗尽、CPU 饥饿）未做矩阵。
 - **边界**：未测试 2.9/2.12+ 等其他版本；CA 根证书轮换、跨机 WAN、route-port-only、SIGTERM/SIGINT 平台专项与 2h+ soak 仍按已知限制保留；不修改 connectnats 线协议/API/默认值。
 
+## ADR-CL-052 最终验证矩阵索引与 issue 收口
+
+**状态**：已采纳
+
+新增 `docs/verification.md`，集中列出基础门禁、本地进程/5m heavy/30m soak、Docker 集群/网络/TLS/gateway/mTLS/叶证书轮换、NATS 2.10.22/2.11.17/2.15.4 版本矩阵、受限资源冒烟的复现命令与实测结果，以及明确未验证边界（跨机 WAN、route-port-only、CA 根轮换、更严格资源失败边界、SIGTERM/SIGINT 专项、其他 NATS 版本、2h+ soak）；README 增加指向该索引的链接。同步核对并关闭早期 epic #1/#2/#3 与 tracking #28（#4/#14/#15/#24/#25/#26 已在此前关闭），全部子 issue 已收口。未修改 connectnats 线协议/API/默认值。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，`nats:2.10.22`/`2.11.17-alpine` 版本冒烟与 64m/0.25CPU/64pids/1024nofile 受限资源冒烟通过；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更严格进程资源失败边界、SIGTERM/SIGINT 平台专项、其他 NATS 版本与 2h+ 长时 soak 尚未全部实现/验证。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，`nats:2.10.22`/`2.11.17-alpine` 版本冒烟与 64m/0.25CPU/64pids/1024nofile 受限资源冒烟通过；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更严格进程资源失败边界、SIGTERM/SIGINT 平台专项、其他 NATS 版本与 2h+ 长时 soak 尚未全部实现/验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
