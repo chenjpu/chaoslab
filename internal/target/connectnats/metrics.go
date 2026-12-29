@@ -31,11 +31,12 @@ import (
 // unmatched callbacks, late drains, and terminal codes can be located by side,
 // procedure, and stream token.
 type MetricsRecorder struct {
-	mu          sync.Mutex
-	states      map[metricKey]*metricState
-	live        map[streamKey]*liveStreamState
-	serverEnded map[string]string
-	issues      []model.StreamIssue
+	mu                sync.Mutex
+	states            map[metricKey]*metricState
+	live              map[streamKey]*liveStreamState
+	serverEnded       map[string]string
+	retainServerEnded bool
+	issues            []model.StreamIssue
 }
 
 type metricKey struct {
@@ -69,10 +70,23 @@ type metricState struct {
 // NewMetricsRecorder returns an empty recorder.
 func NewMetricsRecorder() *MetricsRecorder {
 	return &MetricsRecorder{
-		states:      make(map[metricKey]*metricState),
-		live:        make(map[streamKey]*liveStreamState),
-		serverEnded: make(map[string]string),
+		states:            make(map[metricKey]*metricState),
+		live:              make(map[streamKey]*liveStreamState),
+		serverEnded:       make(map[string]string),
+		retainServerEnded: true,
 	}
+}
+
+// SetRetainServerEnded controls whether every server StreamEnded code is
+// retained for post-run cancel checks. Only scenarios with ExpectCancel calls
+// need this table; long soak runs disable it so memory stays bounded.
+func (m *MetricsRecorder) SetRetainServerEnded(retain bool) {
+	m.mu.Lock()
+	m.retainServerEnded = retain
+	if !retain {
+		m.serverEnded = nil
+	}
+	m.mu.Unlock()
 }
 
 // MetricsForSide returns callbacks that tag every observation with side. A
@@ -181,7 +195,7 @@ func (m *MetricsRecorder) onEnd(side string, info connectnats.StreamMetrics, err
 		code = connect.CodeOf(err).String()
 	}
 	state.errorCodes[code]++
-	if info.Server && info.StreamID != "" {
+	if m.retainServerEnded && info.Server && info.StreamID != "" {
 		m.serverEnded[info.StreamID] = code
 	}
 }

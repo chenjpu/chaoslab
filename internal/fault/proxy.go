@@ -59,6 +59,7 @@ type Proxy struct {
 	bytes            int64
 	active           int64
 	dialFails        int64
+	trackLifecycle   atomic.Bool
 }
 
 // Direction identifies one half of a proxied TCP connection.
@@ -109,6 +110,7 @@ func NewProxy(name, targetURL string, seed uint64) (*Proxy, error) {
 		milestones: make(map[string]map[Milestone]time.Time),
 		rand:       rng.New(seed),
 	}
+	p.trackLifecycle.Store(true)
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -209,6 +211,13 @@ func (p *Proxy) infoHeaderless() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.headerlessInfo
+}
+
+// SetTrackLifecycle enables or disables per-stream lifecycle correlation in
+// the proxy. Long runs without frame faults or cancel assertions can disable
+// it so the proxy does not retain per-stream maps for the whole run.
+func (p *Proxy) SetTrackLifecycle(enabled bool) {
+	p.trackLifecycle.Store(enabled)
 }
 
 // SetMilestoneHandler installs an optional callback for lifecycle milestones
@@ -590,7 +599,7 @@ func (p *Proxy) pipe(dst, src net.Conn, direction Direction, state *connState) {
 					}
 					pending = pending[:0]
 				case wireComplete:
-					if unit.hasFrame || unit.procedure != "" {
+					if p.trackLifecycle.Load() && (unit.hasFrame || unit.procedure != "") {
 						if event, observed := state.enrich(&unit, direction); observed {
 							p.recordMilestone(event)
 							if handler := p.milestoneCallback(); handler != nil {

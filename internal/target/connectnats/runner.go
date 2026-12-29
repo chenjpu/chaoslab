@@ -138,8 +138,29 @@ func NewRunner(cfg model.Config, store *artifact.Store) *Runner {
 		handlers:     newHandlerTracker(),
 		serviceCount: len(topo.Services),
 	}
+	if !scenarioNeedsServerEndedCodes(cfg.Scenario) {
+		r.metrics.SetRetainServerEnded(false)
+	}
 	r.setPhase("init")
 	return r
+}
+
+func scenarioNeedsServerEndedCodes(scenario string) bool {
+	switch scenario {
+	case openingCancelScenario, lateFrameScenario, cancelLossScenario, restartOpeningScenario:
+		return true
+	default:
+		return false
+	}
+}
+
+func scenarioNeedsLifecycleTracking(scenario string) bool {
+	switch scenario {
+	case openingCancelScenario, lateFrameScenario, creditStallScenario, slowConsumerScenario, restartOpeningScenario, cancelLossScenario, protocolAdversarialScenario:
+		return true
+	default:
+		return false
+	}
 }
 
 // SetPhase records the coarse phase used in timeline events.
@@ -388,6 +409,9 @@ func (r *Runner) setup(ctx context.Context) error {
 		return err
 	}
 	r.proxy = proxy
+	if !scenarioNeedsLifecycleTracking(r.cfg.Scenario) && len(r.cfg.FrameFaults) == 0 {
+		proxy.SetTrackLifecycle(false)
+	}
 	if r.cfg.Scenario == openingCancelScenario {
 		proxy.SetFrameFaults([]fault.FrameFault{{
 			Action:    fault.FrameDelay,
