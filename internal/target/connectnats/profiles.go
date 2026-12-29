@@ -358,6 +358,9 @@ func ResolveConfig(cfg model.Config) (model.Config, error) {
 	if !isCluster && len(cfg.ClusterURLs) > 0 {
 		return cfg, fmt.Errorf("--cluster-urls is only supported by cluster scenarios")
 	}
+	if cfg.Scenario == soakScenario {
+		cfg.StreamLedger = true
+	}
 	usesContainers := cfg.Scenario == clusterFaultsScenario || cfg.Scenario == clusterReloadScenario || cfg.Scenario == clusterAuthScenario || cfg.Scenario == clusterGatewayFaultsScenario || cfg.Scenario == clusterLeafFaultsScenario || cfg.Scenario == clusterCertRotationScenario
 	if usesContainers && len(cfg.ClusterContainers) < 2 {
 		return cfg, fmt.Errorf("scenario %q requires at least two --cluster-containers entries", cfg.Scenario)

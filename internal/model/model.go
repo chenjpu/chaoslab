@@ -146,7 +146,10 @@ type Config struct {
 	// for mTLS cluster listeners in cluster-tls-gateway.
 	ClusterCert string `json:"cluster_cert,omitempty"`
 	ClusterKey  string `json:"cluster_key,omitempty"`
-	OutDir      string `json:"out_dir"`
+	// StreamLedger evaluates calls.jsonl incrementally instead of retaining
+	// every call record in memory; soak enables it by default for long runs.
+	StreamLedger bool   `json:"stream_ledger,omitempty"`
+	OutDir       string `json:"out_dir"`
 }
 
 // CallRecord is one row of the call ledger. It deliberately records what the

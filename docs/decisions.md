@@ -672,9 +672,32 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 
 新增 `docs/verification.md`，集中列出基础门禁、本地进程/5m heavy/30m soak、Docker 集群/网络/TLS/gateway/mTLS/叶证书轮换、NATS 2.10.22/2.11.17/2.15.4 版本矩阵、受限资源冒烟的复现命令与实测结果，以及明确未验证边界（跨机 WAN、route-port-only、CA 根轮换、更严格资源失败边界、SIGTERM/SIGINT 专项、其他 NATS 版本、2h+ soak）；README 增加指向该索引的链接。同步核对并关闭早期 epic #1/#2/#3 与 tracking #28（#4/#14/#15/#24/#25/#26 已在此前关闭），全部子 issue 已收口。未修改 connectnats 线协议/API/默认值。
 
+## ADR-CL-053 调用账本流式评估（`--stream-ledger`）与 2h soak 基础
+
+**状态**：已采纳
+
+- `model.Config` 新增 `StreamLedger`（JSON `stream_ledger`）与 CLI `--stream-ledger`；`soak` 场景在 `ResolveConfig` 中默认启用。启用后 `Runner.appendCall` 只更新 outcome 计数，不再将 `CallRecord` 追加到内存 `r.calls`；`calls.jsonl` 仍由 `store.AppendCall` 逐行落盘。
+- `oracle.EvaluateObservedStream(in, stream)` 与 `EvaluateObserved` 共享同一评估逻辑，区别仅在调用记录来源：流式读取 `calls.jsonl`，逐条执行 `evaluateCall`；只为 live streams、active handlers 与 cancel 调用保留少量记录用于边界归类；cancel 检查通过一次流式扫描构造 `CancelCheck`。`TestEvaluateObservedStreamMatchesSlice` 验证 slice 与流式路径输出完全一致。
+- `Runner.Run` 在 `StreamLedger` 模式下用 `ledgerRows`/outcome map 生成 call 统计，不加载全量调用，最终 `releaseRunState` 仍释放 proxy milestones。
+- **证据**：Linux/WSL `soak --seed 1 --duration 30s`（soak 默认 stream_ledger=true）9521 calls strict/lenient PASS、known-boundaries=0；`soak-samples.json` 7 样本，in-run heap 峰值 12,962,856 bytes（同规模内存账本约 23.8MB），goroutines 52→44、fds 26→26、NATS 连接 4/订阅 19 稳定；`soak-recovery` 与 `soak-resource-drift` 通过；`gofmt`、`go vet`、`go test ./...` 通过。2h soak 待执行并记录到后续 ADR；未修改 connectnats。
+
+## ADR-CL-054 更严格进程资源失败矩阵与 SIGTERM/SIGINT 专项
+
+**状态**：已采纳
+
+- **受限资源矩阵**：新增 `deploy/docker/docker-compose.strict.yml`（`STRICT_MEM_LIMIT`、`STRICT_CPUS`、`STRICT_PIDS_LIMIT`、`STRICT_NOFILE` 环境变量，默认 32m/0.1/32/64），对 3 个 NATS 节点生效。实测（Docker Engine 29.10.2，nats:2.15.4，`cluster-smoke` seed1）：
+  - 组合严格限制 32m/0.1CPU/32pids/64nofile：72 calls PASS；
+  - 内存 6m（Docker 最小允许值，<6m 被 daemon 拒绝）、pids 8、nofile 32、CPU 0.01 各自 72 calls PASS（CPU 0.01 wall 4.9s vs 3.6s）；
+  - pids 4：NATS 容器启动失败，Go runtime 线程创建崩溃（exit 2）；nofile 8/16：容器 init 失败 `too many open files`（runc/O CI）；
+  - 6m 内存下 idle 与 smoke 均未触发 OOM kill，因此 OOM 失败语义仍未验证。
+- **SIGTERM/SIGINT**：
+  - `NatsProcess.Signal(os.Signal)` / `Wait` 新方法；Linux/WSL `TestNatsProcessSignalsGracefulExit` 分别对 SIGTERM 与 SIGINT 启动真实 nats-server 后发送信号，断言进程退出、端口不再监听、重复 Signal 返回错误（两子测试 PASS；Windows 跳过，平台不支持子进程信号投递）。
+  - `cmd/chaos` 的 `signal.NotifyContext` 追加 `syscall.SIGTERM`；Linux/WSL 在 `soak --duration 30s` 运行 3s 后分别发送 SIGTERM 与 SIGINT：两例均 exit 0、写出完整 artifacts（summary/report/events 等）、`teardown-complete` 事件存在、summary 无 `run error`。
+- **边界**：Windows 信号投递仍不支持（沿用 Kill fallback）；更重负载下的 OOM/CPU 饥饿失败语义、跨机 WAN、route-port-only、CA 根轮换、其他版本与 2h+ soak 未全部覆盖。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak` 已实跑通过，`nats:2.10.22`/`2.11.17-alpine` 版本冒烟与 64m/0.25CPU/64pids/1024nofile 受限资源冒烟通过；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更严格进程资源失败边界、SIGTERM/SIGINT 平台专项、其他 NATS 版本与 2h+ 长时 soak 尚未全部实现/验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak`、流式账本、`nats:2.10.22`/`2.11.17-alpine` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更重负载 OOM/CPU 饥饿失败语义、其他 NATS 版本与 2h soak（进行中/待记录）尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

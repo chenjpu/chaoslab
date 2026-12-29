@@ -1,0 +1,28 @@
+# Override with configurable strict resource limits for failure matrix runs:
+#   STRICT_MEM_LIMIT=24m STRICT_CPUS=0.1 STRICT_PIDS_LIMIT=32 STRICT_NOFILE=64 \
+#     docker compose -f docker-compose.yml -f docker-compose.strict.yml up -d
+services:
+  nats-1:
+    mem_limit: ${STRICT_MEM_LIMIT:-32m}
+    cpus: ${STRICT_CPUS:-0.1}
+    pids_limit: ${STRICT_PIDS_LIMIT:-32}
+    ulimits:
+      nofile:
+        soft: ${STRICT_NOFILE:-64}
+        hard: ${STRICT_NOFILE:-64}
+  nats-2:
+    mem_limit: ${STRICT_MEM_LIMIT:-32m}
+    cpus: ${STRICT_CPUS:-0.1}
+    pids_limit: ${STRICT_PIDS_LIMIT:-32}
+    ulimits:
+      nofile:
+        soft: ${STRICT_NOFILE:-64}
+        hard: ${STRICT_NOFILE:-64}
+  nats-3:
+    mem_limit: ${STRICT_MEM_LIMIT:-32m}
+    cpus: ${STRICT_CPUS:-0.1}
+    pids_limit: ${STRICT_PIDS_LIMIT:-32}
+    ulimits:
+      nofile:
+        soft: ${STRICT_NOFILE:-64}
+        hard: ${STRICT_NOFILE:-64}

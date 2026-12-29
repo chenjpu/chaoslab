@@ -24,7 +24,8 @@ go test -race ./... -count=1
 | 快速冒烟 | `go run ./cmd/chaos run --scenario smoke --seed 1` | 通过；`light`/`heavy` 默认故障场景通过（历史证据见 ADR 账本） |
 | 默认 5m heavy seed1 | `go run ./cmd/chaos run --scenario heavy --seed 1` | 242229 calls（194615 ok + 47614 error），13 故障窗口，handlers 212702/212702，strict/lenient PASS，known-boundaries=1（`connection-loss-handshake-frame`），heap 2,165,152 vs baseline 713,800，goroutines 3→3，fds 12→12，wall 306.8s（ADR-CL-047） |
 | 默认 5m heavy seed2 | `go run ./cmd/chaos run --scenario heavy --seed 2` | 258408 calls（214204 ok + 44204 error），13 故障窗口，handlers 234167/234167，strict/lenient PASS，known-boundaries=0，heap 2,265,776 vs baseline 708,192，goroutines 3→3，fds 12→12，wall 305.5s（ADR-CL-047） |
-| 30m soak | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30m` | 583264 calls（574887 ok + 8377 error），180 个故障窗口（4 类各 45），handlers 574963/574963，strict/lenient PASS，known-boundaries=0；182 个采样点；NATS 连接 4、订阅 19 稳定，live max 8，handlers active max 3；周期 heap 峰值 2.09GB 为 harness 账本成本，释放后 final heap 1,852,784 vs baseline 709,448（+1.14MB），goroutines 3→3，fds 12→12；`soak-recovery`/`soak-resource-drift` 通过（ADR-CL-048） |
+| 30m soak（内存账本） | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30m` | 583264 calls（574887 ok + 8377 error），180 个故障窗口（4 类各 45），handlers 574963/574963，strict/lenient PASS，known-boundaries=0；182 个采样点；NATS 连接 4、订阅 19 稳定，live max 8，handlers active max 3；周期 heap 峰值 2.09GB 为 harness 账本成本，释放后 final heap 1,852,784 vs baseline 709,448（+1.14MB），goroutines 3→3，fds 12→12；`soak-recovery`/`soak-resource-drift` 通过（ADR-CL-048） |
+| 流式账本 soak 30s | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 30s`（soak 默认 `stream_ledger=true`） | 9521 calls PASS；`soak-samples.json` in-run heap 峰值 12.96MB（同规模内存账本版本约 23.8MB），goroutines 52→44、fds 26→26、NATS 连接 4/订阅 19 不变；oracle 与内存路径等价（ADR-CL-053；2h 结果见下） |
 | 定向场景 | `opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults` | 各场景 seed1/seed2 与 `-race` 通过，预期错误码/资源归零/micro 对账断言见对应 ADR-CL-006～043、045 |
 
 30m soak 中 in-run heap 样本包含内存账本（58 万条调用），不是被测库泄漏；最终资源判定在 `releaseRunState` 释放账本与 proxy milestone 后进行。
@@ -56,6 +57,8 @@ go test -race ./... -count=1
 | 旧版本 A | `NATS_IMAGE=nats:2.11.17-alpine` | `cluster-smoke` 72 calls PASS；`cluster-tls-leaf` 16 calls PASS（ADR-CL-046） |
 | 旧版本 B | `NATS_IMAGE=nats:2.10.22` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 12 calls PASS（ADR-CL-051） |
 | 受限资源 | `docker-compose.yml` + `docker-compose.resources.yml`（`mem_limit: 64m`、`cpus: 0.25`、`pids_limit: 64`、`nofile 1024/1024`） | `cluster-smoke` 72 calls PASS，`docker inspect` 确认限制生效（ADR-CL-051） |
+| 更严格资源矩阵 | `docker-compose.strict.yml`（`STRICT_MEM_LIMIT`/`STRICT_CPUS`/`STRICT_PIDS_LIMIT`/`STRICT_NOFILE`） | 32m/0.1CPU/32pids/64nofile PASS；6m 内存、8 pids、32 nofile、0.01 CPU 各自 `cluster-smoke` 72 calls PASS；4 pids 启动失败（Go runtime 线程创建失败 exit 2）；8/16 nofile 容器 init 失败 `too many open files`；Docker 最小内存 6MB 下未触发 OOM kill（ADR-CL-054） |
+| 信号 | Linux/WSL `TestNatsProcessSignalsGracefulExit`；chaoslab 对 SIGTERM/SIGINT 处理 | nats-server 接收 SIGTERM/SIGINT 后退出且端口释放；chaoslab `soak` 运行中收到 SIGTERM/SIGINT 后正常收尾并写出完整 artifacts、exit 0、teardown-complete；Windows 无进程信号投递能力，测试跳过（ADR-CL-054） |
 
 ## 5. 已知 finding 状态
 
@@ -68,7 +71,7 @@ go test -race ./... -count=1
 - **跨主机 WAN**：本地单机 Docker 不等价；需要多主机或独立网络 namespace 与真实链路延迟/丢包。
 - **仅 route 端口选择性过滤**：当前覆盖节点级网络隔离与接口级定向 netem/带宽；NATS 双栈与已建立 route 连接使 route-port-only 过滤不稳定，作为已知边界保留。
 - **CA 根证书轮换**：已覆盖同一 CA 下叶证书轮换；CA 根轮换需要同步更新所有节点与客户端 RootCAs，尚未实现。
-- **更严格进程资源失败边界**：已做 64m/0.25CPU/64pids/1024nofile 正常冒烟；OOM、fd 耗尽、CPU 饥饿等失败语义未做矩阵。
-- **SIGTERM/SIGINT 平台专项**：Linux 下 `nats-stop` graceful 已在 5m heavy/30m soak 相关运行中验证，Windows 为 Kill fallback；对 harness/进程签名信号退出的系统矩阵未单独做。
+- **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败与 6m 内存/8 pids/32 nofile/0.01 CPU 正常路径；Docker 最小内存 6MB 下未触发 OOM kill，更重负载的 OOM/CPU 饥饿失败语义未验证。
+- **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
 - **其他 NATS 版本**：仅验证 2.10.22、2.11.17、2.15.4；2.9/2.12+ 等版本及其 `headers`/`max_payload` 差异未验证。
-- **2h+ soak**：30m 已通过；更长时间与账本流式化未做（30m 时 in-run 账本峰值约 2.1GB）。
+- **2h+ soak**：30m（内存账本与流式账本）已通过；2h 流式账本运行状态在完成后记录，更长时间未验证。

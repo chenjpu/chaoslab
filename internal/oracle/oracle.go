@@ -92,6 +92,32 @@ func Evaluate(in Input) model.OracleReport {
 // resource verdict is returned separately so a runner can release its ledger
 // before sampling the final heap and goroutine counts.
 func EvaluateObserved(in Input) model.OracleReport {
+	report, _ := evaluateObserved(in, func(yield func(model.CallRecord) error) error {
+		for _, call := range in.Calls {
+			if err := yield(call); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return report
+}
+
+// EvaluateObservedStream is EvaluateObserved over a call stream instead of an
+// in-memory Call slice. It keeps only the call records needed to attribute
+// live streams, active handlers, and cancel checks, so long runs can evaluate
+// the on-disk ledger without loading every row into memory.
+func EvaluateObservedStream(
+	in Input,
+	stream func(yield func(model.CallRecord) error) error,
+) (model.OracleReport, error) {
+	return evaluateObserved(in, stream)
+}
+
+func evaluateObserved(
+	in Input,
+	stream func(yield func(model.CallRecord) error) error,
+) (model.OracleReport, error) {
 	var report model.OracleReport
 	addStrict := func(v model.Violation) {
 		v.Mode = "strict"
@@ -108,15 +134,44 @@ func EvaluateObserved(in Input) model.OracleReport {
 	classifier := newBoundaryClassifier(in, func(rec model.BoundaryRecord) {
 		report.KnownBoundaries = append(report.KnownBoundaries, rec)
 	})
-
-	for _, call := range in.Calls {
-		evaluateCall(call, in.Faults, classifier, addStrict, addLenient, addBoth)
+	neededCallIDs := make(map[string]bool)
+	neededStreamIDs := make(map[string]bool)
+	for _, active := range in.Handlers.Active {
+		if active.CallID != "" {
+			neededCallIDs[active.CallID] = true
+		}
+		if active.StreamID != "" {
+			neededStreamIDs[active.StreamID] = true
+		}
 	}
-	evaluateCancelChecks(in, addBoth)
+	for _, snapshot := range []model.MetricsSnapshot{in.Early, in.Late} {
+		for _, live := range snapshot.LiveStreams {
+			if live.StreamID != "" {
+				neededStreamIDs[live.StreamID] = true
+			}
+		}
+	}
+	var cancelCalls []model.CallRecord
+	if err := stream(func(call model.CallRecord) error {
+		evaluateCall(call, in.Faults, classifier, addStrict, addLenient, addBoth)
+		if call.ExpectCancel {
+			cancelCalls = append(cancelCalls, call)
+		}
+		if neededCallIDs[call.ID] {
+			classifier.callByID[call.ID] = call
+		}
+		if neededStreamIDs[call.StreamID] {
+			classifier.callByStream[call.StreamID] = call
+		}
+		return nil
+	}); err != nil {
+		return report, err
+	}
+	evaluateCancelCalls(in.Cancels, cancelCalls, addBoth)
 	evaluateHandlers(in, classifier, addBoth)
 	evaluateMetrics(in, classifier, addStrict, addLenient)
 	evaluateMicro(in, addBoth)
-	return report
+	return report, nil
 }
 
 // boundaryClassifier separates known connection-loss residue from real stream
@@ -136,20 +191,13 @@ type boundaryClassifier struct {
 }
 
 func newBoundaryClassifier(in Input, add func(model.BoundaryRecord)) *boundaryClassifier {
-	c := &boundaryClassifier{
-		callByStream: make(map[string]model.CallRecord, len(in.Calls)),
-		callByID:     make(map[string]model.CallRecord, len(in.Calls)),
+	return &boundaryClassifier{
+		callByStream: make(map[string]model.CallRecord),
+		callByID:     make(map[string]model.CallRecord),
 		faults:       in.Faults,
 		seen:         make(map[string]bool),
 		add:          add,
 	}
-	for _, call := range in.Calls {
-		c.callByID[call.ID] = call
-		if call.StreamID != "" {
-			c.callByStream[call.StreamID] = call
-		}
-	}
-	return c
 }
 
 func (c *boundaryClassifier) clientConnectionLoss(call model.CallRecord) ([]string, bool) {
@@ -296,15 +344,12 @@ func (c *boundaryClassifier) classifyHandler(active model.HandlerObservation) bo
 	return true
 }
 
-func evaluateCancelChecks(in Input, addBoth func(model.Violation)) {
-	byCall := make(map[string]model.CancelCheck, len(in.Cancels))
-	for _, check := range in.Cancels {
+func evaluateCancelCalls(cancels []model.CancelCheck, calls []model.CallRecord, addBoth func(model.Violation)) {
+	byCall := make(map[string]model.CancelCheck, len(cancels))
+	for _, check := range cancels {
 		byCall[check.CallID] = check
 	}
-	for _, call := range in.Calls {
-		if !call.ExpectCancel {
-			continue
-		}
+	for _, call := range calls {
 		base := model.Violation{
 			CallID:    call.ID,
 			Procedure: call.Procedure,

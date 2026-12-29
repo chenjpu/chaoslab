@@ -16,6 +16,7 @@ package oracle
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -811,5 +812,83 @@ func TestExpectedErrorBehavior(t *testing.T) {
 	})
 	if countRule(report.Strict, "expected-error-detail") != 1 || countRule(report.Lenient, "expected-error-detail") != 1 {
 		t.Fatalf("wrong expected-error detail must fail both: strict=%v lenient=%v", report.Strict, report.Lenient)
+	}
+}
+
+func TestEvaluateObservedStreamMatchesSlice(t *testing.T) {
+	t0 := baseTime()
+	faults := []model.FaultWindow{{
+		ID: "fault-01-proxy-cut", Kind: "proxy-cut",
+		StartedAt: t0, EndedAt: t0.Add(time.Second),
+	}}
+	ok := okCall(t0.Add(20 * time.Millisecond))
+	ok.ID = "call-ok"
+	cancelCall := failingCall(t0.Add(50*time.Millisecond), "canceled")
+	cancelCall.ID = "call-cancel"
+	cancelCall.StreamID = "stream-cancel"
+	cancelCall.ExpectedCode = "canceled"
+	cancelCall.ExpectCancel = true
+	cancelCall.EndedAt = t0.Add(150 * time.Millisecond)
+	liveCall := failingCall(t0.Add(60*time.Millisecond), "unavailable")
+	liveCall.ID = "call-live"
+	liveCall.StreamID = "stream-live"
+	liveCall.Procedure = "/svc01/Count"
+	liveCall.EndedAt = t0.Add(160 * time.Millisecond)
+	handlerCall := failingCall(t0.Add(70*time.Millisecond), "unavailable")
+	handlerCall.ID = "call-handler"
+	handlerCall.StreamID = "stream-handler"
+	handlerCall.Procedure = "/svc01/Collect"
+	handlerCall.EndedAt = t0.Add(170 * time.Millisecond)
+	handshake := failingCall(t0.Add(80*time.Millisecond), "internal")
+	handshake.ID = "call-handshake"
+	handshake.StreamID = "stream-handshake"
+	handshake.ErrorMessage = "frame msg before ready"
+	handshake.EndedAt = t0.Add(180 * time.Millisecond)
+
+	late := model.MetricsSnapshot{
+		CapturedAt: t0.Add(12 * time.Second),
+		Counts: []model.MetricCount{{
+			Side: "server:primary#g1", Procedure: liveCall.Procedure, Started: 1, Ready: 1, Live: 1,
+		}},
+		LiveStreams: []model.LiveStream{{
+			Side: "server:primary#g1", Procedure: liveCall.Procedure, StreamID: liveCall.StreamID,
+			Server: true, Ready: true, StartedAt: t0, AgeMS: 12000,
+		}},
+	}
+	input := Input{
+		Calls:  []model.CallRecord{ok, cancelCall, liveCall, handlerCall, handshake},
+		Faults: faults,
+		Cancels: []model.CancelCheck{{
+			CallID: cancelCall.ID, StreamID: cancelCall.StreamID, Procedure: cancelCall.Procedure,
+			Published: true, ServerEndCode: "canceled", ServerStreamOK: true,
+		}},
+		Late: late,
+		Handlers: model.HandlerLifecycle{
+			Started: 1,
+			Active: []model.HandlerObservation{{
+				CallID: handlerCall.ID, Procedure: handlerCall.Procedure,
+				StreamID: handlerCall.StreamID, StartedAt: t0, AgeMS: 12000,
+			}},
+		},
+		DrainWindow:           5 * time.Second,
+		ConnectionDrainWindow: 10 * time.Second,
+	}
+	want := EvaluateObserved(input)
+	got, err := EvaluateObservedStream(input, func(yield func(model.CallRecord) error) error {
+		for _, call := range input.Calls {
+			if err := yield(call); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("EvaluateObservedStream: %v", err)
+	}
+	if !reflect.DeepEqual(want, got) {
+		t.Fatalf("stream report differs:\nwant=%+v\ngot =%+v", want, got)
+	}
+	if len(got.KnownBoundaries) != 3 {
+		t.Fatalf("known boundaries = %+v, want live + handler + handshake", got.KnownBoundaries)
 	}
 }

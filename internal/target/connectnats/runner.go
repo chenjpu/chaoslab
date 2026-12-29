@@ -15,7 +15,9 @@
 package connectnats
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -98,6 +100,7 @@ type Runner struct {
 	ledgerRows  atomic.Int64
 	callsMu     sync.Mutex
 	calls       []model.CallRecord
+	outcomes    map[string]int
 	faultSeq    atomic.Int64
 	faultsMu    sync.Mutex
 	activeFault map[string]int
@@ -131,6 +134,7 @@ func NewRunner(cfg model.Config, store *artifact.Store) *Runner {
 		activeFault:  make(map[string]int),
 		warningSeen:  make(map[string]struct{}),
 		metrics:      NewMetricsRecorder(),
+		outcomes:     make(map[string]int),
 		handlers:     newHandlerTracker(),
 		serviceCount: len(topo.Services),
 	}
@@ -242,7 +246,13 @@ func (r *Runner) snapshotFaults() []model.FaultWindow {
 
 func (r *Runner) appendCall(rec model.CallRecord) {
 	r.callsMu.Lock()
-	r.calls = append(r.calls, rec)
+	if !r.cfg.StreamLedger {
+		r.calls = append(r.calls, rec)
+	}
+	if r.outcomes == nil {
+		r.outcomes = make(map[string]int)
+	}
+	r.outcomes[rec.Outcome]++
 	r.callsMu.Unlock()
 }
 
@@ -250,6 +260,48 @@ func (r *Runner) snapshotCalls() []model.CallRecord {
 	r.callsMu.Lock()
 	defer r.callsMu.Unlock()
 	return append([]model.CallRecord(nil), r.calls...)
+}
+
+func (r *Runner) snapshotOutcomes() map[string]int {
+	r.callsMu.Lock()
+	defer r.callsMu.Unlock()
+	out := make(map[string]int, len(r.outcomes))
+	for outcome, count := range r.outcomes {
+		out[outcome] = count
+	}
+	return out
+}
+
+// streamStoredCalls reads calls.jsonl row by row so the streaming oracle path
+// does not retain the full call ledger in memory.
+func (r *Runner) streamStoredCalls(yield func(model.CallRecord) error) error {
+	path := filepath.Join(r.store.Dir(), "calls.jsonl")
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec model.CallRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return fmt.Errorf("decode calls.jsonl line %d: %w", lineNo, err)
+		}
+		if err := yield(rec); err != nil {
+			return err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read calls.jsonl: %w", err)
+	}
+	return nil
 }
 
 func (r *Runner) addCheck(check model.MicroCheck) {
@@ -828,26 +880,43 @@ func (r *Runner) waitConnected(timeout time.Duration) error {
 	}
 }
 
+func (r *Runner) cancelCheckForCall(call model.CallRecord) (model.CancelCheck, bool) {
+	if !call.ExpectCancel {
+		return model.CancelCheck{}, false
+	}
+	check := model.CancelCheck{
+		CallID:    call.ID,
+		StreamID:  call.StreamID,
+		Procedure: call.Procedure,
+	}
+	if r.proxy != nil && call.StreamID != "" {
+		check.Published = r.proxy.HasMilestone(call.StreamID, fault.MilestoneCancel)
+	}
+	if r.metrics != nil && call.StreamID != "" {
+		check.ServerEndCode, check.ServerStreamOK = r.metrics.ServerEndedCode(call.StreamID)
+	}
+	return check, true
+}
+
 func (r *Runner) cancelChecks(calls []model.CallRecord) []model.CancelCheck {
 	var out []model.CancelCheck
 	for _, call := range calls {
-		if !call.ExpectCancel {
-			continue
+		if check, ok := r.cancelCheckForCall(call); ok {
+			out = append(out, check)
 		}
-		check := model.CancelCheck{
-			CallID:    call.ID,
-			StreamID:  call.StreamID,
-			Procedure: call.Procedure,
-		}
-		if r.proxy != nil && call.StreamID != "" {
-			check.Published = r.proxy.HasMilestone(call.StreamID, fault.MilestoneCancel)
-		}
-		if r.metrics != nil && call.StreamID != "" {
-			check.ServerEndCode, check.ServerStreamOK = r.metrics.ServerEndedCode(call.StreamID)
-		}
-		out = append(out, check)
 	}
 	return out
+}
+
+func (r *Runner) cancelChecksStream() ([]model.CancelCheck, error) {
+	var out []model.CancelCheck
+	err := r.streamStoredCalls(func(call model.CallRecord) error {
+		if check, ok := r.cancelCheckForCall(call); ok {
+			out = append(out, check)
+		}
+		return nil
+	})
+	return out, err
 }
 
 // drainWindow picks the observation window for the active run: connection-loss
@@ -950,6 +1019,7 @@ func (r *Runner) releaseRunState() {
 	r.metrics = nil
 	r.handlers = nil
 	r.topo = nil
+	r.outcomes = nil
 	if r.proxy != nil {
 		r.proxy.SetMilestoneHandler(nil)
 		r.proxy.ClearMilestones()

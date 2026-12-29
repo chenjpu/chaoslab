@@ -52,7 +52,8 @@ go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/b
 - `--cluster-net-containers`：与 `--cluster-urls` 顺序对应的网络命名空间 sidecar 名，仅 `cluster-network-faults` 使用。
 - `--cluster-configs`：与 `--cluster-urls` 顺序对应的宿主机 `nats.conf` 路径，仅 `cluster-reload`/`cluster-auth` 使用。
 - `--cluster-ca`：宿主机 CA 证书路径，`cluster-tls-leaf`/`cluster-leaf-faults`/`cluster-tls-gateway` 用于验证 `tls://` 集群 URL。
-- `--cluster-cert` / `--cluster-key`：mTLS 客户端证书与私钥路径，仅 `cluster-tls-gateway` 使用（必须与 `--cluster-ca` 同时提供）。
+- `--cluster-cert` / `--cluster-key`：mTLS 客户端证书与私钥路径，`cluster-tls-gateway`/`cluster-cert-rotation` 使用（必须与 `--cluster-ca` 同时提供）。
+- `--stream-ledger`：不把完整调用账本保留在内存，改为流式读取 `calls.jsonl` 做 oracle 评估；`soak` 默认启用。
 - `--out`：产物目录；省略时写入 `artifacts/<scenario>-seed<seed>-<UTC时间>`。
 
 退出码：0 表示 strict 与 lenient 均通过；1 表示存在 oracle finding；2 表示参数或 harness 运行错误。
