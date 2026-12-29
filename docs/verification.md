@@ -48,7 +48,7 @@ go test -race ./... -count=1
 | `cluster-gateway` | `docker-compose.gateway.yml`，4 个 URL（A/B 各 2） | 16 calls PASS；A→B 独有 `/gw/GwEcho`、B→A service0、micro PING（ADR-CL-037） |
 | `cluster-gateway-faults` | 同上 + 4 个 `--cluster-containers chaoslab-gw-a1,a2,b1,b2` | 40 calls PASS；B1/B2 分担、kill B1 接管、重启恢复（ADR-CL-038） |
 | `cluster-tls-gateway` | `docker-compose.tls-gateway.yml`，4 个 `tls://` URL + `--cluster-ca/--cluster-cert/--cluster-key` | 16 calls PASS（seed1/seed2）；无客户端证书与无 CA 连接被拒、mTLS 双向 gateway、micro PING/STATS（ADR-CL-044/049） |
-| `cluster-cert-rotation` | 同上 + 4 个 gateway 容器名；要求 `ca.key` 在 CA 同目录 | 12 calls PASS（seed1/seed2）；同 CA 签发新 server/client 叶证书 + SIGHUP，A1/B1 呈现新序列号，轮换后双向调用与 micro 发现成功，结束恢复原证书（hash 一致，ADR-CL-050） |
+| `cluster-cert-rotation` | 同上 + 4 个 gateway 容器名；要求 `ca.key` 在 CA 同目录 | 16 calls PASS（seed1/seed2）；先同 CA 叶证书轮换，再生成新 CA+server/client 全套证书轮换；校验 A1/B1 呈现新序列号、旧 CA/旧客户端被拒、新 CA gateway 双向调用与 `$SRV.PING` 成功，结束恢复全部证书（hash 一致，ADR-CL-050/057） |
 
 ## 4. 版本矩阵与受限资源
 
@@ -71,7 +71,6 @@ go test -race ./... -count=1
 
 - **跨主机 WAN**：本地单机 Docker 不等价；需要多主机或独立网络 namespace 与真实链路延迟/丢包。
 - **仅 route 端口选择性过滤**：当前覆盖节点级网络隔离与接口级定向 netem/带宽；NATS 双栈与已建立 route 连接使 route-port-only 过滤不稳定，作为已知边界保留。
-- **CA 根证书轮换**：已覆盖同一 CA 下叶证书轮换；CA 根轮换需要同步更新所有节点与客户端 RootCAs，尚未实现。
 - **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败与 6m 内存/8 pids/32 nofile/0.01 CPU 正常路径；Docker 最小内存 6MB 下未触发 OOM kill，更重负载的 OOM/CPU 饥饿失败语义未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
 - **其他 NATS 版本**：仅验证 2.10.22、2.11.17、2.15.4；2.9/2.12+ 等版本及其 `headers`/`max_payload` 差异未验证。

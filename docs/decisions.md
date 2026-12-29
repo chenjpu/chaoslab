@@ -713,9 +713,21 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **发现并归类边界**：首评 strict/lenient 各报 1 条 `success-content-digest`：`load-compound-w03-c501997`（`/svc01/Collect`，client-stream）在 `proxy-flap` 窗口内成功返回，但响应摘要等于仅首条 payload（31 字节），而非 4 条拼接（49 字节）；服务端只收到 open 内嵌首条消息与 close-send，中间 3 条 `msg` 帧在断链窗口丢失。原因：core NATS at-most-once 且 `close-send` 无序号，尾部 `msg` 丢失时服务端看不到序号缺口，会按已收到的前缀正常应答。oracle 新增 `classifyClientStreamTailLoss`：仅当 `outcome=ok`、`shape=client`、消息计数匹配且 digest 不一致、并与连接丢失故障窗口重叠时，记录 known-boundary `connection-loss-client-stream-tail`（其他 shape/窗口外 digest 不一致仍失败）。用新 oracle 对现有 2h artifacts 重评：strict=0、lenient=0、known-boundaries=1（`/svc01/Collect` 该调用），附 oracle 单测。
 - **边界**：这是 NATS at-most-once 在流尾部不可检测丢失的已知边界，属于协议 v1 不能静默修复的限制（用户若需 at-least-once 需 JetStream/幂等键）；未修改 connectnats。2h 以上 soak 未验证。
 
+## ADR-CL-057 `cluster-cert-rotation` 扩展：CA 根证书轮换
+
+**状态**：已采纳
+
+- `cluster-cert-rotation` 在原有同 CA 叶证书轮换之后追加 CA 根轮换阶段：`issueDevCA` 生成全新自签 CA（24h），用新 CA 重签 server/client 证书并覆盖宿主 `ca.crt`/`ca.key`/`server.crt`/`server.key`/`client.crt`/`client.key`，向 4 个 gateway 容器发送 SIGHUP；备份扩展为包含 `ca.crt`，defer 恢复全部文件并 HUP，等待 A1/B1 恢复原服务器序列号后再退出 load 阶段（保证后续 final micro checks 使用原信任链）。
+- 新增检查：
+  - `ca-rotated-server-cert-active`：A1 与 B1 呈现新 CA 签发的新服务器序列号；
+  - `old-ca-rejected`：使用备份旧 CA 与旧 client 证书的裸连接失败（TLS 校验/客户端证书拒绝）；
+  - `post-ca-rotation-gateway-calls`：新 CA 下的 pinned A1 客户端经 gateway 调用 B1 `/gw/GwEcho` 4 次成功（`gw_delta=4`）；
+  - `post-ca-rotation-micro-discovery`：新 monitor 连接（新 CA 校验）请求 `$SRV.PING` 成功。
+- **证据**（Windows Docker Engine 29.10.2 linux/amd64，nats:2.15.4）：`cluster-cert-rotation --seed 1/--seed 2` 各 16 calls、9 项 `cluster-check` 全通过（原有 5 项 + 新增 4 项），strict/lenient PASS、known-boundaries=0；运行后 `ca.crt`/`server.crt`/`client.crt` hash 恢复一致；`gofmt`、`go vet`、`go test ./...` 通过；验证后 `docker compose ... down -v` 清理。未修改 connectnats。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h 流式 `soak`（2h 经 ADR-CL-056 边界归类后 strict/lenient 双 PASS、known-boundaries=1）、`nats:2.10.22`/`2.11.17-alpine` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更重负载 OOM/CPU 饥饿失败语义、其他 NATS 版本与 2h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h 流式 `soak`（2h 经 ADR-CL-056 边界归类后 strict/lenient 双 PASS、known-boundaries=1）、`nats:2.10.22`/`2.11.17-alpine` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、其他 NATS 版本与 2h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。

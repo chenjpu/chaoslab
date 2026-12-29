@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -33,6 +34,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"github.com/chenjpu/connectnats"
+	"github.com/nats-io/nats.go"
 
 	"github.com/chenjpu/chaoslab/internal/model"
 )
@@ -42,6 +44,8 @@ func (r *Runner) executeClusterCertRotation(ctx context.Context) error {
 		"baseline-gateway-calls",
 		"rotate-leaf-certs-sighup",
 		"post-rotation-gateway-calls",
+		"rotate-ca-and-leaf-certs-sighup",
+		"post-ca-rotation-gateway-calls",
 	}, r.runClusterCertRotationLoad)
 }
 
@@ -62,13 +66,14 @@ func (r *Runner) runClusterCertRotationLoad(ctx context.Context) error {
 		}
 	}
 	backup := make(map[string][]byte)
-	for _, path := range []string{caKeyPath, serverCertPath, serverKeyPath, clientCertPath, clientKeyPath} {
+	for _, path := range []string{r.cfg.ClusterCA, caKeyPath, serverCertPath, serverKeyPath, clientCertPath, clientKeyPath} {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}
 		backup[path] = data
 	}
+	originalSerial, _ := tlsPeerSerial(urls[0], r.cfg.ClusterCA)
 	rotated := false
 	defer func() {
 		if !rotated {
@@ -79,6 +84,9 @@ func (r *Runner) runClusterCertRotationLoad(ctx context.Context) error {
 		}
 		for _, container := range r.cfg.ClusterContainers[:4] {
 			_ = r.dockerContainerSignal(container, "HUP")
+		}
+		if originalSerial != "" {
+			_, _ = waitPeerSerials(urls, r.cfg.ClusterCA, originalSerial, 5*time.Second)
 		}
 	}()
 
@@ -251,7 +259,145 @@ func (r *Runner) runClusterCertRotationLoad(ctx context.Context) error {
 	r.clusterCheck(2, "svc01", "post-rotation-micro-discovery",
 		"micro discovery remains reachable after leaf certificate rotation",
 		pingErr == nil && ping.ID != "", fmt.Sprintf("id=%s err=%v", ping.ID, pingErr))
+
+	// Rotate the root CA as well: write a brand new CA plus server/client
+	// certificates signed by it, reload all nodes, and verify both sides.
+	newCACertPEM, newCAKeyPEM, newCACert, newCAKey, err := issueDevCA("chaoslab-ca-rotated")
+	if err != nil {
+		return err
+	}
+	caServerCert, caServerKey, caServerSerial, err := issueDevLeafCert(newCACert, newCAKey, "nats",
+		[]string{"localhost", "nats-1", "nats-2", "nats-3", "leaf", "a1", "a2", "b1", "b2"},
+		[]net.IP{net.ParseIP("127.0.0.1")}, false)
+	if err != nil {
+		return err
+	}
+	caClientCert, caClientKey, _, err := issueDevLeafCert(newCACert, newCAKey, "chaoslab-client", nil, nil, true)
+	if err != nil {
+		return err
+	}
+	for path, data := range map[string][]byte{
+		r.cfg.ClusterCA: newCACertPEM,
+		caKeyPath:       newCAKeyPEM,
+		serverCertPath:  caServerCert,
+		serverKeyPath:   caServerKey,
+		clientCertPath:  caClientCert,
+		clientKeyPath:   caClientKey,
+	} {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			return fmt.Errorf("write rotated CA file %s: %w", path, err)
+		}
+	}
+	for _, container := range r.cfg.ClusterContainers[:4] {
+		if err := r.dockerContainerSignal(container, "HUP"); err != nil {
+			return fmt.Errorf("reload %s after CA rotation: %w", container, err)
+		}
+	}
+	caReloaded, caReloadDetail := waitPeerSerials(urls, r.cfg.ClusterCA, caServerSerial, 5*time.Second)
+	r.clusterCheck(0, "mtls", "ca-rotated-server-cert-active",
+		"A1 and B1 present a server certificate signed by the new CA after SIGHUP",
+		caReloaded, caReloadDetail)
+
+	oldDir, err := os.MkdirTemp("", "chaoslab-old-ca-*")
+	if err != nil {
+		return fmt.Errorf("create old CA temp dir: %w", err)
+	}
+	defer os.RemoveAll(oldDir)
+	oldCAPath := filepath.Join(oldDir, "ca.crt")
+	oldClientCertPath := filepath.Join(oldDir, "client.crt")
+	oldClientKeyPath := filepath.Join(oldDir, "client.key")
+	_ = os.WriteFile(oldCAPath, backup[r.cfg.ClusterCA], 0o644)
+	_ = os.WriteFile(oldClientCertPath, backup[clientCertPath], 0o644)
+	_ = os.WriteFile(oldClientKeyPath, backup[clientKeyPath], 0o644)
+	oldConn, oldErr := nats.Connect(urls[0],
+		nats.RootCAs(oldCAPath),
+		nats.ClientCert(oldClientCertPath, oldClientKeyPath),
+		nats.Timeout(2*time.Second),
+		nats.NoReconnect(),
+	)
+	if oldErr == nil {
+		oldConn.Close()
+	}
+	r.clusterCheck(0, "mtls", "old-ca-rejected",
+		"a client using the previous CA and client certificate fails after CA rotation",
+		oldErr != nil, fmt.Sprintf("rejected=%t", oldErr != nil))
+
+	caPostOK, caPostDelta, caPostDetail := callGateway("ca-rotated", urls[0], 4)
+	r.clusterCheck(1, "gw", "post-ca-rotation-gateway-calls",
+		"client with new CA reaches the gateway-mounted service after CA rotation",
+		caPostOK && caPostDelta == 4,
+		fmt.Sprintf("gw_delta=%d %s", caPostDelta, caPostDetail))
+
+	newMonitor, err := r.connectNatsURLs("chaos-ca-rotation-monitor", urls)
+	if err != nil {
+		return fmt.Errorf("connect monitor with new CA: %w", err)
+	}
+	defer newMonitor.Close()
+	pingSubject := "$SRV.PING." + expectations[0].name
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	pingMsg, pingErr := newMonitor.RequestWithContext(pingCtx, pingSubject, nil)
+	pingCancel()
+	caPingOK := pingErr == nil
+	if caPingOK {
+		var newPing struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(pingMsg.Data, &newPing); err != nil || newPing.ID == "" {
+			caPingOK = false
+		}
+	}
+	r.clusterCheck(2, "svc01", "post-ca-rotation-micro-discovery",
+		"micro discovery answers on a connection verified by the new CA",
+		caPingOK, fmt.Sprintf("err=%v", pingErr))
 	return nil
+}
+
+func issueDevCA(commonName string) (certPEM, keyPEM []byte, cert *x509.Certificate, key *rsa.PrivateKey, err error) {
+	key, err = rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("generate CA key: %w", err)
+	}
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("generate CA serial: %w", err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("create CA certificate: %w", err)
+	}
+	cert, err = x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("parse generated CA certificate: %w", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	return certPEM, keyPEM, cert, key, nil
+}
+
+func waitPeerSerials(urls []string, caPath, want string, timeout time.Duration) (bool, string) {
+	deadline := time.Now().Add(timeout)
+	detail := ""
+	for time.Now().Before(deadline) {
+		serialA1, errA1 := tlsPeerSerial(urls[0], caPath)
+		serialB1, errB1 := tlsPeerSerial(urls[2], caPath)
+		detail = fmt.Sprintf("a1=%s(%v) b1=%s(%v) want=%s", serialA1, errA1, serialB1, errB1, want)
+		if errA1 == nil && errB1 == nil && serialA1 == want && serialB1 == want {
+			return true, detail
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false, detail
 }
 
 func loadDevCA(certPath, keyPath string) (*x509.Certificate, *rsa.PrivateKey, error) {
