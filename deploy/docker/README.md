@@ -25,7 +25,14 @@ Verified version matrix (ADR-CL-046/051):
   (16 calls PASS).
 - `nats:2.10.22`: `cluster-smoke` (72 PASS), `cluster-tls-leaf` (16 PASS),
   `cluster-gateway` (16 PASS), `cluster-tls-gateway` (16 PASS), and
-  `cluster-cert-rotation` (12 PASS).
+  `cluster-cert-rotation` (16 PASS).
+- `nats:2.12.15`: `cluster-smoke` (72 PASS), `cluster-tls-leaf` (16 PASS),
+  `cluster-gateway` (16 PASS), `cluster-tls-gateway` (16 PASS), and
+  `cluster-cert-rotation` (16 PASS).
+- `nats:2.9.25`: `cluster-smoke` (72 PASS), `cluster-gateway` (16 PASS),
+  `cluster-tls-gateway` (16 PASS), `cluster-cert-rotation` (16 PASS);
+  `cluster-tls-leaf` FAILs because 2.9 detects a leafnode loop when one leaf
+  connects to three remote hubs in the same cluster (version boundary).
 
 A resource-constrained override (`docker-compose.resources.yml`) applies
 `mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to

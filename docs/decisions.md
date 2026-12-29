@@ -725,9 +725,17 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
   - `post-ca-rotation-micro-discovery`：新 monitor 连接（新 CA 校验）请求 `$SRV.PING` 成功。
 - **证据**（Windows Docker Engine 29.10.2 linux/amd64，nats:2.15.4）：`cluster-cert-rotation --seed 1/--seed 2` 各 16 calls、9 项 `cluster-check` 全通过（原有 5 项 + 新增 4 项），strict/lenient PASS、known-boundaries=0；运行后 `ca.crt`/`server.crt`/`client.crt` hash 恢复一致；`gofmt`、`go vet`、`go test ./...` 通过；验证后 `docker compose ... down -v` 清理。未修改 connectnats。
 
+## ADR-CL-058 NATS 版本矩阵扩展：2.9.25 与 2.12.15
+
+**状态**：已采纳
+
+- `nats:2.12.15`（Docker 实跑，seed1）：`cluster-smoke` 72 calls、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 strict/lenient PASS，known-boundaries=0。
+- `nats:2.9.25`（Docker 实跑，seed1）：`cluster-smoke` 72、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 PASS；`cluster-tls-leaf` FAIL（20 findings）：leaf 节点日志显示连接 3 个同集群 hub remote 时触发 `Loop detected for leafnode account="$G"`，属于 2.9 对同 cluster 多 remote leaf 拓扑的版本行为差异；未修改场景配置去规避，作为版本边界记录。
+- 累计已验证版本：2.9.25、2.10.22、2.11.17-alpine、2.12.15、2.15.4；2.8/2.13/2.14 等其余版本未验证。未修改 connectnats 线协议/API/默认值。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h 流式 `soak`（2h 经 ADR-CL-056 边界归类后 strict/lenient 双 PASS、known-boundaries=1）、`nats:2.10.22`/`2.11.17-alpine` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、其他 NATS 版本与 2h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h 流式 `soak`（2h 经 ADR-CL-056 边界归类后 strict/lenient 双 PASS、known-boundaries=1）、`nats:2.9.25`/`2.10.22`/`2.11.17-alpine`/`2.12.15` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、2.8/2.13/2.14 等其他 NATS 版本与 2h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
