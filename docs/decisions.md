@@ -695,6 +695,16 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
   - `cmd/chaos` 的 `signal.NotifyContext` 追加 `syscall.SIGTERM`；Linux/WSL 在 `soak --duration 30s` 运行 3s 后分别发送 SIGTERM 与 SIGINT：两例均 exit 0、写出完整 artifacts（summary/report/events 等）、`teardown-complete` 事件存在、summary 无 `run error`。
 - **边界**：Windows 信号投递仍不支持（沿用 Kill fallback）；更重负载下的 OOM/CPU 饥饿失败语义、跨机 WAN、route-port-only、CA 根轮换、其他版本与 2h+ soak 未全部覆盖。
 
+## ADR-CL-055 长跑内存真正有界：按需保留 serverEnded 与 proxy 生命周期状态
+
+**状态**：已采纳
+
+- 2h 流式账本 soak 首跑（PR #77，2186619 calls）strict/lenient PASS，但 `soak-samples.json` in-run heap 峰值仍达 2.94GB、final 样本 1.71GB（释放后 final heap 仅 2.84MB）。定位为两个未随账本流式化关闭的按流保留表：
+  - `MetricsRecorder.serverEnded` 为每个 server stream 永久保存终态码；仅 `ExpectCancel` 场景需要 `ServerEndedCode`。`SetRetainServerEnded(false)` 在非 `opening-cancel`/`late-frame`/`cancel-loss`/`restart-opening` 场景禁用，`ServerEndedCode` 返回未找到。
+  - `fault.Proxy.milestones` 与每连接 `connState` 的 stream maps 为所有流保留生命周期；仅需要 cancel milestone 或帧级规则（含 arm_at）的场景需要。新增 `Proxy.SetTrackLifecycle(bool)`（默认 true 保持测试兼容），在无 `FrameFaults` 且非帧级/取消场景禁用 `connState.enrich`/`recordMilestone`。
+- **验证**：Linux/WSL `soak --seed 1 --duration 30s`（stream_ledger=true）9603 calls strict/lenient PASS；`soak-samples.json` in-run heap 峰值 2,263,720 bytes、final 样本 1,833,296 bytes（此前 12.96MB / 23.8MB），goroutines 52→44、fds 26→26、NATS 连接 4/订阅 19 稳定；`soak-recovery`/`soak-resource-drift` 通过；`go vet`、`go test ./...` 通过。2h 复跑在后续 ADR 记录。
+- **边界**：为了正确性，取消/帧级场景仍保留这些表（运行时长有限）；无界流式账本的主要长跑场景 soak 已解除按流内存增长。未修改 connectnats。
+
 ## 已知限制
 
 - 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m `soak`、流式账本、`nats:2.10.22`/`2.11.17-alpine` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、CA 根证书轮换、更重负载 OOM/CPU 饥饿失败语义、其他 NATS 版本与 2h soak（进行中/待记录）尚未全部验证（详见 docs/verification.md）。
