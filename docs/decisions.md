@@ -733,9 +733,17 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - `nats:2.9.25`（Docker 实跑，seed1）：`cluster-smoke` 72、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 PASS；`cluster-tls-leaf` FAIL（20 findings）：leaf 节点日志显示连接 3 个同集群 hub remote 时触发 `Loop detected for leafnode account="$G"`，属于 2.9 对同 cluster 多 remote leaf 拓扑的版本行为差异；未修改场景配置去规避，作为版本边界记录。
 - 累计已验证版本：2.9.25、2.10.22、2.11.17-alpine、2.12.15、2.15.4；2.8/2.13/2.14 等其余版本未验证。未修改 connectnats 线协议/API/默认值。
 
+## ADR-CL-059 Linux/WSL 4 小时有界内存流式 soak
+
+**状态**：已采纳
+
+- Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 nats-server v2.15.4，main `3e7283b`）执行 `soak --seed 1 --duration 4h`（stream_ledger=true）：4,654,374 calls（4,585,972 ok + 68,402 error），1440 个故障窗口（`proxy-delay`/`client-restart`/`service-shutdown`/`proxy-flap` 各 360），handlers 4,586,473/4,586,473（全部退出），strict=PASS 0、lenient=PASS 0、known-boundaries=0，wall 14526.0s；`calls.jsonl` 3,848,533,321 bytes。
+- 资源：`soak-samples.json` 1442 个样本（baseline + 1440 cycle + final）；in-run heap 1.43MB..11.51MB、final 样本 6.91MB，goroutines 41..76（final 44）、fds 14..31（final 26）、NATS 连接 4、订阅 19 全程不变，live_streams 最大 9、handlers_active 最大 4；`soak-recovery` 与 `soak-resource-drift` 通过。teardown 后 oracle final heap 4,038,816 vs baseline 706,384（+3.33MB），goroutines 3→3，fds 12→12。
+- 结论：有界流式账本在 4h/465 万 calls 下保持常数级内存与稳定连接/订阅计数，无 finding；4h 以上更长浸泡未验证。未修改 connectnats。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h 流式 `soak`（2h 经 ADR-CL-056 边界归类后 strict/lenient 双 PASS、known-boundaries=1）、`nats:2.9.25`/`2.10.22`/`2.11.17-alpine`/`2.12.15` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、2.8/2.13/2.14 等其他 NATS 版本与 2h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h/4h 流式 `soak`（2h 1 条 known-boundary、4h 无 finding）、`nats:2.9.25`/`2.10.22`/`2.11.17-alpine`/`2.12.15` 版本冒烟、受限/更严格资源矩阵和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、2.8/2.13/2.14 等其他 NATS 版本与 4h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
