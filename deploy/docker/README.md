@@ -178,16 +178,20 @@ go run ./cmd/chaos run --scenario cluster-cert-rotation --seed 1 \
 docker compose -f deploy/docker/docker-compose.tls-gateway.yml down -v
 ```
 
-The scenario generates new server/client leaf certificates under the same CA,
-sends SIGHUP to all four nodes, checks the presented server certificate serial
-changed on both clusters, verifies gateway calls in both directions with new
-client certificates, and restores the original leaf files afterwards.
+The scenario first generates new server/client leaf certificates under the
+same CA, sends SIGHUP to all four nodes, checks the presented server
+certificate serial changed on both clusters, and verifies gateway calls in
+both directions with the new leaf certificates. It then generates a brand new
+CA plus server/client certificates signed by it, reloads all four nodes again,
+checks the new server serial on both clusters, rejects a connection using the
+old CA/client pair, verifies gateway calls and `$SRV.PING` with the new CA, and
+restores all original certificate files afterwards.
 
 Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a cluster fault backend:
-route-port-only filtering, CA-root rotation, cross-host WAN, stricter process
-resource failure limits, and long soak.
+route-port-only filtering, cross-host WAN, heavier process resource failure
+limits, and 2h+ soak.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.
