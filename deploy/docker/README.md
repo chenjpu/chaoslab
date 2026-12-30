@@ -97,9 +97,11 @@ docker compose -f deploy/docker/docker-compose.yml \
 | tight nofile | 64m / 0.25 / 64 / 32 nofile | PASS |
 | nofile exhaustion | 64m / 0.25 / 64 / 8 or 16 nofile | FAIL container init: `too many open files` (runc) |
 | CPU starvation | 64m / 0.01 CPU / 64 / 1024 | PASS, wall 4.9s vs 3.6s baseline |
-| Below CPU floor | 64m / 0.001 CPU / 64 / 1024 | FAIL container init: cgroup `cpu.max` invalid argument (minimum quota 0.01 CPU) |
+| Below CPU floor via `cpus` | 64m / `cpus: 0.001` / 64 / 1024 | FAIL container init: cgroup `cpu.max` invalid argument (the `cpus` shorthand floor is 0.01 CPU) |
+| 0.001 CPU hard quota | `docker-compose.cpu-quota.yml`: `cpu_period=1000000`, `cpu_quota=1000` (0.001 CPU) | Containers Up, but `cluster-smoke` setup fails exit 2 with 0 calls (`dial tcp ...:4222: i/o timeout` or handshake EOF); after `docker update --cpu-period=1000000 --cpu-quota=10000` (0.01 CPU) same containers recover 72 calls PASS, wall 4.7s |
 | Extreme CPU starvation, 1 burner/node | 0.01 CPU + one in-cgroup shell busy loop per node (alpine image) | 72 calls PASS, wall 42.4s, avg 413.2ms / max 1299.6ms; recovery after killing burners 72 calls PASS, wall 5.3s |
 | Extreme CPU starvation, 2 burners/node | 0.01 CPU + two in-cgroup shell busy loops per node (alpine image) | 61 ok + 11 `deadline_exceeded` (2s timeout), wall 94.5s, strict/lenient 13 findings expected (no fault window); kill burners -> 72 calls PASS, wall 5.9s |
+| Host CFS scheduler starvation | `docker-compose.scheduler-starvation.yml`: NATS on CPU 0 with `cpu_shares=2`; stress container on CPU 0 with `cpu_shares=262144` | `cluster-smoke` setup fails exit 2 with 0 calls (`dial tcp ...:4222: i/o timeout`); `docker rm -f chaoslab-cpu-stress` -> same containers recover 72 calls PASS, wall 3.5s |
 
 Docker rejects memory below 6MB, but a 6MB-limited node can be OOM-killed by
 holding a stalled raw subscriber while publishing 64KiB messages:
@@ -122,11 +124,30 @@ The flood stopped after ~427 published 64KiB messages; `chaoslab-nats-1` was
 `OOMKilled=true exit=137`, and after `docker start` the cluster-smoke check
 passed 72 calls again.
 
-Docker/cgroup rejects a CPU quota below 0.01 CPU (`0.001` fails container init
-with `cpu.max: invalid argument`). To push beyond an idle 0.01-CPU container,
-run the alpine image (`nats:2.15.4-alpine`, has `/bin/sh`) and start CPU busy
-loops inside the same container cgroup so they share the 0.01-CPU quota with
-`nats-server`:
+The Docker `cpus` shorthand rejects values below 0.01 CPU (`STRICT_CPUS=0.001`
+fails container init with `cpu.max: invalid argument`). A lower hard quota is
+still possible with explicit `cpu_period`/`cpu_quota` in
+`docker-compose.cpu-quota.yml` (default period 1000000us, quota 1000us = 0.001
+CPU; use it with the base compose file because strict.yml sets NanoCPUs, which
+conflicts with CPU period). At 0.001 CPU the three containers stay Up but
+cannot serve cluster setup: `cluster-smoke --call-timeout 1s` exits 2 with 0
+calls on `dial tcp ...:4222: i/o timeout`, and a second run after an 8s wait
+exits 2 on `connect chaos-mount-replica ...: EOF`. Raising the quota on the
+same containers restores service:
+
+```powershell
+docker compose -f deploy/docker/docker-compose.yml `
+  -f deploy/docker/docker-compose.cpu-quota.yml up -d
+# ...run the failing cluster-smoke, then raise quota to 0.01 CPU:
+docker update --cpu-period=1000000 --cpu-quota=10000 chaoslab-nats-1 chaoslab-nats-2 chaoslab-nats-3
+# ...cluster-smoke --call-timeout 2s -> 72 calls PASS, wall 4.7s
+docker compose -f deploy/docker/docker-compose.yml `
+  -f deploy/docker/docker-compose.cpu-quota.yml down -v
+```
+
+To push beyond an idle 0.01-CPU container, run the alpine image
+(`nats:2.15.4-alpine`, has `/bin/sh`) and start CPU busy loops inside the same
+container cgroup so they share the 0.01-CPU quota with `nats-server`:
 
 ```powershell
 $env:NATS_IMAGE = "nats:2.15.4-alpine"
@@ -145,8 +166,29 @@ average 413ms, max 1300ms). With two burners per node most calls hit the 2s
 call timeout (`61 ok + 11 deadline_exceeded`, wall 94.5s); strict/lenient
 report the expected `deadline_exceeded`/`micro-check` findings because the run
 has no injected fault window, while NATS stays alive and killing the burners
-restores 72/72 calls in 5.9s. Quotas below 0.01 CPU are not testable through
-the Docker cgroup API.
+restores 72/72 calls in 5.9s. The minimum hard quota reachable this way is
+0.001 CPU (kernel quota floor 1ms with 1s period).
+
+Host CFS scheduler starvation (no hard quota) uses
+`docker-compose.scheduler-starvation.yml` to pin the three NATS nodes to CPU 0
+with `cpu_shares=2`, then starts a maximum-weight CPU loop on CPU 0 after NATS
+is ready:
+
+```powershell
+docker compose -f deploy/docker/docker-compose.yml `
+  -f deploy/docker/docker-compose.scheduler-starvation.yml up -d
+docker run -d --name chaoslab-cpu-stress --cpuset-cpus=0 `
+  --cpu-shares=262144 --entrypoint sh nats:2.15.4-alpine `
+  -c 'while :; do :; done'
+# cluster-smoke --call-timeout 1s -> exit 2, 0 calls: dial tcp ...:4222: i/o timeout
+docker rm -f chaoslab-cpu-stress
+# cluster-smoke --call-timeout 2s -> 72 calls PASS, wall 3.5s
+docker compose -f deploy/docker/docker-compose.yml `
+  -f deploy/docker/docker-compose.scheduler-starvation.yml down -v
+```
+
+Quotas below 0.001 CPU and non-Docker host-kernel scheduler starvation remain
+outside the testable Docker/cgroup surface.
 
 Process-level fd exhaustion (`docker-compose.process-limits.yml`, used with
 `NATS_IMAGE=nats:2.15.4-alpine` because the default scratch image has no
