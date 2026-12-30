@@ -41,6 +41,23 @@ Verified version matrix (ADR-CL-046/051):
   `nats-2.conf` (`lame_duck_grace_period: 500ms`), recorded as a version/config
   boundary.
 
+Cross-version `headers` / `max_payload` probe (`cmd/versionprobe`, script
+runs every listed image against the disposable 3-node compose cluster):
+
+```powershell
+pwsh -NoProfile -File deploy/docker/version-matrix.ps1
+```
+
+For all seven tested images (`2.8.4`, `2.9.25`, `2.10.22`, `2.11.17-alpine`,
+`2.12.15`, `2.14.11`, `2.15.4`) the default server reports `max_payload =
+1048576`, `headers = true`; header roundtrip, no-responders status mapping
+(`nats: no responders available for request`), local oversize rejection
+(`nats: maximum payload exceeded`) with the connection left alive, and raw
+oversize rejection (`-ERR 'Maximum Payload Violation'` followed by connection
+close) all behaved identically. No version difference was observed with the
+default `max_payload`; custom `max_payload` reload behavior is covered by
+`cluster-reload` only on `2.15.4`.
+
 A resource-constrained override (`docker-compose.resources.yml`) applies
 `mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to
 the three NATS nodes:
@@ -241,9 +258,9 @@ restores all original certificate files afterwards.
 Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
-`cluster-leaf-faults`. Still not wired into a cluster fault backend:
-route-port-only filtering, physical cross-host WAN, heavier process resource
-failure limits, and 4h+ soak.
+`cluster-leaf-faults`. Still not wired into a generic Docker cluster fault
+backend: route-port-only filtering, physical cross-host WAN, extreme
+CPU-starvation failure semantics, and 4h+ soak.
 
 For a Linux netns + veth WAN-shaped cluster without root or Docker, run from
 WSL2: `bash deploy/wsl/netns-wan.sh` (three NATS nodes and the chaoslab client
@@ -251,5 +268,14 @@ in separate network namespaces connected by a bridge, with `tc netem`
 20ms +/- 5ms one-way delay per host; it writes
 `artifacts/cluster-smoke-netns-wan`). This is a local network-namespace WAN
 emulation, not a physical multi-host WAN.
+
+Route-port-only selective isolation is also verified in the same netns lab:
+`bash deploy/wsl/netns-route-port.sh` applies `tc prio` + `u32` filters on
+`wan-s2` egress matching only TCP source/destination port `6222` (route) and
+sends those packets to `netem loss 100%`, leaving port `4222` untouched. It
+runs `cmd/routeprobe` from the client namespace: a direct request to
+`wan-s2:4222` succeeds (`pong`) while a request through `wan-s1:4222` (which
+would need the route to `wan-s2`) fails with `no responders available for
+request`; output is `artifacts/netns-route-port.json`.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.
