@@ -10,7 +10,7 @@ scenarios can run against another locally available NATS server version. For
 example, with PowerShell:
 
 ```powershell
-$env:NATS_IMAGE = "nats:2.11.17-alpine"
+$env:NATS_IMAGE = "nats:2.14.11"
 docker compose -f deploy/docker/docker-compose.yml up -d
 go run ./cmd/chaos run --scenario cluster-smoke --seed 1 `
   --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224
@@ -18,28 +18,18 @@ docker compose -f deploy/docker/docker-compose.yml down -v
 Remove-Item Env:NATS_IMAGE
 ```
 
-Verified version matrix (ADR-CL-046/051):
+Active support matrix is the recent N-2 lines (ADR-CL-064):
 
-- `nats:2.15.4` (default): all cluster/TLS/gateway/rotation/fault scenarios.
-- `nats:2.11.17-alpine`: `cluster-smoke` (72 calls PASS) and `cluster-tls-leaf`
-  (16 calls PASS).
-- `nats:2.10.22`: `cluster-smoke` (72 PASS), `cluster-tls-leaf` (16 PASS),
-  `cluster-gateway` (16 PASS), `cluster-tls-gateway` (16 PASS), and
-  `cluster-cert-rotation` (16 PASS).
-- `nats:2.12.15`: `cluster-smoke` (72 PASS), `cluster-tls-leaf` (16 PASS),
-  `cluster-gateway` (16 PASS), `cluster-tls-gateway` (16 PASS), and
-  `cluster-cert-rotation` (16 PASS).
-- `nats:2.9.25`: `cluster-smoke` (72 PASS), `cluster-gateway` (16 PASS),
-  `cluster-tls-gateway` (16 PASS), `cluster-cert-rotation` (16 PASS);
-  `cluster-tls-leaf` FAILs because 2.9 detects a leafnode loop when one leaf
-  connects to three remote hubs in the same cluster (version boundary).
-- `nats:2.14.11`: all five scenarios pass (`cluster-smoke` 72, TLS leaf 16,
-  gateway 16, TLS gateway 16, cert-rotation 16).
-- `nats:2.8.4`: `cluster-tls-leaf` (16), `cluster-gateway` (16),
-  `cluster-tls-gateway` (16), `cluster-cert-rotation` (16) PASS;
-  `cluster-smoke` cannot start node-2 because 2.8 rejects duration suffixes in
-  `nats-2.conf` (`lame_duck_grace_period: 500ms`), recorded as a version/config
-  boundary.
+- `nats:2.15.4` (default, N): all cluster/TLS/gateway/rotation/fault scenarios.
+- `nats:2.14.11` (N-1): all five core scenarios pass (`cluster-smoke` 72,
+  TLS leaf 16, gateway 16, TLS gateway 16, cert-rotation 16).
+- `nats:2.12.15` (N-2, latest tag before 2.14; 2.13 has no Docker Hub tag):
+  all five core scenarios pass (same call counts).
+
+Older `2.8.4`-`2.11.17` versions were part of earlier compatibility sweeps
+(ADR-CL-046/051/057/058/060) and are not in the active matrix or default probe
+script; 2.8.4 `cluster-smoke` duration parsing and 2.9.25 leafnode loop stay as
+historical boundaries and are no longer maintenance targets.
 
 Cross-version `headers` / `max_payload` probe (`cmd/versionprobe`, script
 runs every listed image against the disposable 3-node compose cluster):
@@ -48,15 +38,15 @@ runs every listed image against the disposable 3-node compose cluster):
 pwsh -NoProfile -File deploy/docker/version-matrix.ps1
 ```
 
-For all seven tested images (`2.8.4`, `2.9.25`, `2.10.22`, `2.11.17-alpine`,
-`2.12.15`, `2.14.11`, `2.15.4`) the default server reports `max_payload =
-1048576`, `headers = true`; header roundtrip, no-responders status mapping
-(`nats: no responders available for request`), local oversize rejection
-(`nats: maximum payload exceeded`) with the connection left alive, and raw
-oversize rejection (`-ERR 'Maximum Payload Violation'` followed by connection
-close) all behaved identically. No version difference was observed with the
-default `max_payload`; custom `max_payload` reload behavior is covered by
-`cluster-reload` only on `2.15.4`.
+For the three active N-2 images (`2.12.15`, `2.14.11`, `2.15.4`) the default
+server reports `max_payload = 1048576`, `headers = true`; header roundtrip,
+no-responders status mapping (`nats: no responders available for request`),
+local oversize rejection (`nats: maximum payload exceeded`) with the
+connection left alive, and raw oversize rejection (`-ERR 'Maximum Payload
+Violation'` followed by connection close) behaved identically. No version
+difference was observed with the default `max_payload`; custom `max_payload`
+reload behavior is covered by `cluster-reload` only on `2.15.4`. Pass
+`-Images` explicitly to probe older or newer tags outside the default matrix.
 
 A resource-constrained override (`docker-compose.resources.yml`) applies
 `mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to
