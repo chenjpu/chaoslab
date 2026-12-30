@@ -33,6 +33,13 @@ Verified version matrix (ADR-CL-046/051):
   `cluster-tls-gateway` (16 PASS), `cluster-cert-rotation` (16 PASS);
   `cluster-tls-leaf` FAILs because 2.9 detects a leafnode loop when one leaf
   connects to three remote hubs in the same cluster (version boundary).
+- `nats:2.14.11`: all five scenarios pass (`cluster-smoke` 72, TLS leaf 16,
+  gateway 16, TLS gateway 16, cert-rotation 16).
+- `nats:2.8.4`: `cluster-tls-leaf` (16), `cluster-gateway` (16),
+  `cluster-tls-gateway` (16), `cluster-cert-rotation` (16) PASS;
+  `cluster-smoke` cannot start node-2 because 2.8 rejects duration suffixes in
+  `nats-2.conf` (`lame_duck_grace_period: 500ms`), recorded as a version/config
+  boundary.
 
 A resource-constrained override (`docker-compose.resources.yml`) applies
 `mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to
@@ -63,6 +70,24 @@ docker compose -f deploy/docker/docker-compose.yml \
 
 Docker rejects memory below 6MB, so an OOM-kill case was not triggered via
 compose; heavier OOM pressure remains unverified.
+
+Process-level fd exhaustion (`docker-compose.process-limits.yml`, used with
+`NATS_IMAGE=nats:2.15.4-alpine` because the default scratch image has no
+`/bin/sh`) applies `ulimit -n` inside the container before `exec nats-server`:
+
+```sh
+$env:NATS_IMAGE = "nats:2.15.4-alpine"
+$env:NATS_PROC_NOFILE = "16"
+docker compose -f deploy/docker/docker-compose.yml \
+  -f deploy/docker/docker-compose.process-limits.yml up -d
+```
+
+- `NATS_PROC_NOFILE=16`: all three containers start, but NATS logs
+  `accept tcp [::]:6222: accept4: too many open files` and `cluster-smoke`
+  fails to connect (`read: i/o timeout`); exit 2.
+- `NATS_PROC_NOFILE=24`: `cluster-smoke` 72 calls PASS; 32 also starts cleanly.
+- Scratch image entrypoint `/nats-server` cannot be wrapped with `/bin/sh`;
+  use the alpine image for process-limit runs.
 
 Start and stop:
 
@@ -198,7 +223,14 @@ Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a cluster fault backend:
-route-port-only filtering, cross-host WAN, heavier process resource failure
-limits, and 2h+ soak.
+route-port-only filtering, physical cross-host WAN, heavier process resource
+failure limits, and 4h+ soak.
+
+For a Linux netns + veth WAN-shaped cluster without root or Docker, run from
+WSL2: `bash deploy/wsl/netns-wan.sh` (three NATS nodes and the chaoslab client
+in separate network namespaces connected by a bridge, with `tc netem`
+20ms +/- 5ms one-way delay per host; it writes
+`artifacts/cluster-smoke-netns-wan`). This is a local network-namespace WAN
+emulation, not a physical multi-host WAN.
 Run destructive tests only against disposable local containers, never against a
 shared context such as `sys.dev` or `veas.dev`.
