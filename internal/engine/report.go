@@ -126,6 +126,7 @@ func RenderReport(s model.Summary) string {
 	line("- `events.jsonl` — timeline of phases, mounts, NATS reconnects, faults, and warnings")
 	line("- `metrics-early.json`, `metrics-late.json` — metrics snapshots after probes and teardown of the load")
 	line("- `micro-checks.json` — PING, INFO, and STATS discovery checks")
+	line("- `cancel-checks.json` — cancel milestone and server stream end observations for expect_cancel calls")
 	line("- `resources.json` — baseline/final goroutine, fd, and heap snapshots plus proxy counters")
 	line("- `goroutines.txt`, `heap.pprof` — end-of-run dumps")
 	line("- `nats-server.log` — external NATS server log")

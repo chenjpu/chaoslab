@@ -32,7 +32,15 @@ go run ./cmd/chaos run --scenario smoke --seed 1
 go run ./cmd/chaos run --scenario light --seed 1 --duration 60s
 go run ./cmd/chaos run --scenario light --seed 2 --out artifacts/light-seed2
 go run ./cmd/chaos run --scenario light --seed 1 --faults none --out artifacts/baseline
+go run ./cmd/chaos recheck --artifacts artifacts/light-seed2
 ```
+
+`recheck` 不重跑场景，只流式读取已有 `calls.jsonl` 及同目录的 `summary.json`/`resources.json`/`faults.jsonl`/`metrics-*.json`/`micro-checks.json`/`cancel-checks.json`，用当前 oracle 重新判定并写出新的 `summary.json` 与 `report.md`：
+
+- `--artifacts`：已有产物目录（必填）。
+- `--out`：重评输出目录；默认 `<artifacts>/recheck`，不覆盖原产物。
+- 旧产物没有 `cancel-checks.json` 且包含 `expect_cancel` 调用时，仅跳过 cancel 校验并在 warnings 中注明，不伪造缺失观测。
+- 退出码与 `run` 相同：0 通过，1 存在 strict/lenient finding，2 读取/参数错误。
 
 `run` 的参数：
 
@@ -224,6 +232,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - `events.jsonl`：阶段、mount、NATS 连接/重连、故障、警告的时间线（带相对起始的 `offset_ms`）。
 - `metrics-early.json`、`metrics-late.json`：探针后与最终阶段的 metrics 快照。
 - `micro-checks.json`：PING/INFO/STATS 检查结果。
+- `cancel-checks.json`：`expect_cancel` 调用的 cancel milestone 与服务端流结束观测（供 `recheck` 使用）。
 - `resources.json`：基线/最终 goroutine、fd（Linux/WSL 可用）、heap 与代理计数。
 - `goroutines.txt`、`heap.pprof`：结束时的 goroutine dump 与堆 profile。
 - `nats-server.log`、`nats.conf`：外部 NATS 服务端日志与 harness 生成的配置。
@@ -261,7 +270,7 @@ micro 的 `$SRV.PING.<name>`、`$SRV.INFO.<name>`、`$SRV.STATS.<name>` 在初�
 - **`max_payload` 降级下的 `Maximum Payload Violation`**：并发 1 MiB 负载时，降级 `max_payload` 后仍在飞/排队的超限帧会被 NATS server 以 `-ERR 'Maximum Payload Violation'` 断开；nats.go 对该 `-ERR` 永久关闭连接且不自动重连。`degradeMaxPayload` 在恢复 8 MiB 基线后重建被关闭的 client/mount/monitor 连接（mount 以新 generation 重新挂载），并记录 `load/connection-repair`；这不是 `connectnats` 的错误码问题。
 - **`ready` 之后帧跨重连投递**：`ready` 丢失而后续 `msg`/`headers` 被 nats.go pending buffer 重连后投递时，客户端按 `protocol.md` §12.1 返回 `internal: frame msg before ready`（或 `frame headers before ready`）；oracle 仅在连接丢失故障窗口内将其归类为 `connection-loss-handshake-frame` known-boundary（ADR-CL-043）。
 - **client-streaming 响应消息丢失**：client-streaming 的唯一响应 `msg` 在断链中丢失而带 trailer 的成功 `end` 帧到达时，客户端按 `protocol.md` §10.3 返回 `unimplemented: unary stream has zero messages`；oracle 仅在连接丢失故障窗口内将该精确文案且 `shape=client` 的调用归类为 `connection-loss-response-frame` known-boundary（ADR-CL-043）。
-- **client-streaming 请求尾部丢失**：断链窗口内尾部 `msg` 帧丢失而 open 内嵌首条消息与 `close-send` 到达时，服务端看不到序号缺口并按已收到前缀成功应答；oracle 仅在连接丢失故障窗口内将 `shape=client` 且成功但 digest 不一致的调用归类为 `connection-loss-client-stream-tail` known-boundary（ADR-CL-056；at-most-once 边界，需要端到端保证请使用 JetStream/幂等键）。
+- **client-streaming 请求尾部丢失**：断链窗口内尾部 `msg` 帧丢失而 open 内嵌首条消息与 `close-send` 到达时，服务端看不到序号缺口并按已收到前缀成功应答；oracle 仅在连接丢失故障窗口内将 `shape=client` 且成功但 digest 不一致的调用归类为 `connection-loss-client-stream-tail` known-boundary（ADR-CL-056/062；at-most-once 边界，需要端到端保证请使用 JetStream/幂等键）。确定性代理丢帧回归位于 `repro/clientstreamtail/repro_test.go`，设 `CHAOSLAB_REPRO=1` 后运行 `go test ./repro/clientstreamtail -v -count=1`。
 
 ## 与 trustlab 的分工
 

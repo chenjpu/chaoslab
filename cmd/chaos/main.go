@@ -38,6 +38,7 @@ const usageText = `chaoslab drives connectnats-go through load and infrastructur
 Usage:
   chaos list
   chaos run [flags]
+  chaos recheck --artifacts <dir> [--out <dir>]
 
 Run flags:
   --scenario       smoke | light | heavy | opening-cancel | late-frame | credit-stall | slow-consumer | restart-opening | cancel-loss | callback-panic | protocol-adversarial | resource-limits | replica-failover | reconnect-patterns | burst | compound-faults | cluster-smoke | cluster-faults | cluster-network-faults | cluster-reload | cluster-auth | cluster-tls-leaf | cluster-gateway | cluster-tls-gateway | cluster-cert-rotation | cluster-gateway-faults | cluster-link-faults | cluster-leaf-faults | soak (default "light")
@@ -86,6 +87,8 @@ func run(args []string) int {
 		return 0
 	case "run":
 		return runScenario(args[1:])
+	case "recheck":
+		return recheckArtifacts(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return 0
@@ -252,6 +255,53 @@ func runScenario(args []string) int {
 		fmt.Fprintf(os.Stderr, "chaoslab: run error: %v\n", runErr)
 		return 2
 	}
+	if !summary.StrictPassed || !summary.LenientPassed {
+		return 1
+	}
+	return 0
+}
+
+func recheckArtifacts(args []string) int {
+	fs := flag.NewFlagSet("recheck", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dir := fs.String("artifacts", "", "existing artifact directory to re-evaluate")
+	outDir := fs.String("out", "", "output directory for the new summary.json and report.md (default <artifacts>/recheck)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "chaoslab: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(*dir) == "" {
+		fmt.Fprintf(os.Stderr, "chaoslab: recheck requires --artifacts <dir>\n")
+		return 2
+	}
+	resolvedOut := *outDir
+	if resolvedOut == "" {
+		resolvedOut = *dir + string(os.PathSeparator) + "recheck"
+	}
+	summary, err := engine.Recheck(*dir, resolvedOut)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaoslab: recheck error: %v\n", err)
+		return 2
+	}
+	fmt.Printf("chaoslab: recheck scenario=%s seed=%d calls=%d\n", summary.Scenario, summary.Seed, summary.Calls)
+	fmt.Printf("oracle: strict=%s (%d) lenient=%s (%d) known-boundaries=%d\n",
+		verdict(summary.StrictPassed), summary.StrictCount,
+		verdict(summary.LenientPassed), summary.LenientCount,
+		summary.KnownBoundaryCount)
+	printFindings("lenient", summary.Oracle.Lenient, 15)
+	printFindings("strict", summary.Oracle.Strict, 15)
+	if len(summary.Warnings) > 0 {
+		fmt.Printf("warnings: %d\n", len(summary.Warnings))
+		for _, warning := range summary.Warnings {
+			fmt.Printf("  - %s\n", oneLine(warning))
+		}
+	}
+	fmt.Printf("artifacts: %s\n", *dir)
+	fmt.Printf("recheck: %s\n", resolvedOut)
+	fmt.Printf("report: %s\n", resolvedOut+string(os.PathSeparator)+"report.md")
 	if !summary.StrictPassed || !summary.LenientPassed {
 		return 1
 	}

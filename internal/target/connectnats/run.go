@@ -113,6 +113,12 @@ func (r *Runner) Run(ctx context.Context) (model.Summary, error) {
 	}
 	faults := r.snapshotFaults()
 	checks := r.snapshotChecks()
+	if cancels == nil {
+		cancels = make([]model.CancelCheck, 0)
+	}
+	if err := r.store.WriteJSON("cancel-checks.json", cancels); err != nil {
+		r.warn("artifact: cancel-checks.json: " + err.Error())
+	}
 	input := oracle.Input{
 		Calls:                 calls,
 		Faults:                faults,

@@ -1,6 +1,6 @@
 # chaoslab 验证矩阵与未验证边界
 
-本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～052），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
+本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～062），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
 
 ## 1. 基础门禁
 
@@ -29,6 +29,8 @@ go test -race ./... -count=1
 | 2h 流式账本 soak | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 2h`（Linux/WSL，main d592330） | 2,329,504 calls（2,294,997 ok + 34,507 error），720 故障窗口（4 类各 180），handlers 2,295,277/2,295,277，wall 7246.1s；722 采样点，in-run heap 峰值 **7.18MB**、final 样本 4.48MB（首跑未关按流表时 2.94GB），goroutines 42..78、fds 14..34、NATS 连接/订阅始终 4/19，live max 9，handlers active max 4；`soak-recovery`/`soak-resource-drift` 通过；oracle 重评 strict/lenient PASS、known-boundaries=1（`connection-loss-client-stream-tail`，`/svc01/Collect` 在 proxy-flap 下尾部请求帧丢失，响应仅前缀）；teardown heap 增长 2.03MB、goroutines 3→3、fds 12→12（ADR-CL-056） |
 | 4h 流式账本 soak | `go run ./cmd/chaos run --scenario soak --seed 1 --duration 4h`（Linux/WSL，main 3e7283b） | 4,654,374 calls（4,585,972 ok + 68,402 error），1440 故障窗口（4 类各 360），handlers 4,586,473/4,586,473，wall 14526.0s，strict/lenient PASS、known-boundaries=0；1442 采样点，in-run heap 1.43MB..11.51MB、final 6.91MB，goroutines 41..76（final 44）、fds 14..31（final 26）、NATS 连接/订阅始终 4/19，live max 9、handlers active max 4；`soak-recovery`/`soak-resource-drift` 通过；teardown heap 增长 3.33MB、goroutines 3→3、fds 12→12（ADR-CL-059） |
 | 定向场景 | `opening-cancel`、`late-frame`、`credit-stall`、`slow-consumer`、`restart-opening`、`cancel-loss`、`callback-panic`、`protocol-adversarial`、`resource-limits`、`replica-failover`、`reconnect-patterns`、`burst`、`compound-faults` | 各场景 seed1/seed2 与 `-race` 通过，预期错误码/资源归零/micro 对账断言见对应 ADR-CL-006～043、045 |
+| 离线重评 `recheck` | `go run ./cmd/chaos recheck --artifacts artifacts/<dir> [--out <dir>]` | 流式重读 `calls.jsonl` 并用当前 oracle 重算 summary/report（默认写 `<dir>/recheck`，不改原产物）；2h soak artifacts 2,329,504 calls 重评 strict/lenient PASS、known-boundaries=1（`connection-loss-client-stream-tail` `/svc01/Collect`），耗时 59.3s；30s soak 9,521 calls PASS；旧版无 `cancel-checks.json` 的 `check13-opening-cancel` 仅跳过 50 个 expect_cancel 校验并告警；新场景运行写入 `cancel-checks.json`（opening-cancel 8s 80 条，recheck 无告警 PASS）（ADR-CL-062） |
+| client-stream 尾部丢失回归 | `CHAOSLAB_REPRO=1 go test ./repro/clientstreamtail -v -count=1` | 确定性 drop 3 个 client→server `msg` 帧（保留 open 内嵌首消息与 close-send）：control 响应 `abcd`/服务端 4 条；故障下响应仅前缀 `a`/服务端 1 条，proxy 观察到 open 与 close-send，客户端仍为成功响应（ADR-CL-062） |
 
 30m soak 中 in-run heap 样本包含内存账本（58 万条调用），不是被测库泄漏；最终资源判定在 `releaseRunState` 释放账本与 proxy milestone 后进行。
 
@@ -67,6 +69,8 @@ go test -race ./... -count=1
 | OOM kill 与恢复 | `STRICT_MEM_LIMIT=6m` + `go run deploy/docker/oom_flood.go`（stalled raw subscriber + 64KiB PUB 洪泛） | 发布约 427 条后 `chaoslab-nats-1` `OOMKilled=true exit=137`；`docker start` 后 `cluster-smoke` 72 calls 重新 PASS（ADR-CL-061） |
 | 进程级 fd 耗尽 | `docker-compose.process-limits.yml` + `NATS_IMAGE=nats:2.15.4-alpine` + `NATS_PROC_NOFILE` | 16：容器启动但 NATS `accept4: too many open files`，`cluster-smoke` 连接超时失败；24：72 calls PASS；32 正常启动（ADR-CL-060） |
 | netns/veth WAN 仿真 | WSL2 `bash deploy/wsl/netns-wan.sh`（无需 sudo，`unshare -rnm` + bridge/veth + `tc netem` 20ms±5ms 每宿主） | 3 节点 cluster + 客户端独立 netns，`cluster-smoke` 72 calls PASS、known-boundaries=0、wall 14.8s，平均调用 127.5ms（min 68.2 / max 363.6），节点名 wan-s1/wan-s2/wan-s3；本地仿真非物理跨主机（ADR-CL-060） |
+| route 端口选择性过滤 | WSL2 `bash deploy/wsl/netns-route-port.sh`（`tc prio` + `u32` 仅匹配 TCP 6222 进出，`netem loss 100%`） | 直连 wan-s2:4222 成功返回 `pong`；经 wan-s1:4222 的跨节点请求因到 wan-s2 的 route 被隔离而失败 `no responders available for request`；未接入通用 Docker cluster fault backend（ADR-CL-062） |
+| 跨版本 headers/max_payload 探针 | `pwsh -NoProfile -File deploy/docker/version-matrix.ps1`（`cmd/versionprobe`，7 个版本） | 2.8.4/2.9.25/2.10.22/2.11.17-alpine/2.12.15/2.14.11/2.15.4 结果一致：`max_payload=1048576`、`headers=true` 且 header 往返成功、无响应者映射 `nats: no responders available for request`、本地超限拒绝 `nats: maximum payload exceeded` 后连接存活、raw 超限收到 `-ERR 'Maximum Payload Violation'` 后连接关闭；默认 max_payload 下未观察差异（ADR-CL-062） |
 | 信号 | Linux/WSL `TestNatsProcessSignalsGracefulExit`；chaoslab 对 SIGTERM/SIGINT 处理 | nats-server 接收 SIGTERM/SIGINT 后退出且端口释放；chaoslab `soak` 运行中收到 SIGTERM/SIGINT 后正常收尾并写出完整 artifacts、exit 0、teardown-complete；Windows 无进程信号投递能力，测试跳过（ADR-CL-054） |
 
 ## 5. 已知 finding 状态
@@ -78,9 +82,9 @@ go test -race ./... -count=1
 以下项目未在 `chaoslab` 实际验证，不得写成已验证：
 
 - **跨主机 WAN**：已做 WSL2 netns + veth + `tc netem` 的本地 WAN 仿真（ADR-CL-060），但物理多主机/真实外部 WAN 仍未验证。
-- **仅 route 端口选择性过滤**：当前覆盖节点级网络隔离与接口级定向 netem/带宽；NATS 双栈与已建立 route 连接使 route-port-only 过滤不稳定，作为已知边界保留。
+- **仅 route 端口选择性过滤（通用 Docker 后端）**：WSL2 netns 实验已用 `tc prio` + `u32` 只丢弃 6222 且 4222 正常（ADR-CL-062）；尚未将该过滤接入通用 Docker sidecar cluster fault backend，Docker sidecar 版本未验证。
 - **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败、6m 内存 OOM kill/重启恢复、进程级 fd 耗尽与 6m/8 pids/32 nofile/0.01 CPU 正常路径；更极端 CPU 饥饿失败语义未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
-- **其他 NATS 版本**：已验证 2.8.4、2.9.25、2.10.22、2.11.17、2.12.15、2.14.11、2.15.4；2.8 更老版本/2.13（Docker Hub 未见标签）及其他未来版本与 `headers`/`max_payload` 细项差异未验证；2.8.4 `cluster-smoke` 配置 duration 兼容性、2.9.25 `cluster-tls-leaf` leafnode loop 已记录为版本边界。
+- **其他 NATS 版本**：已验证 2.8.4、2.9.25、2.10.22、2.11.17、2.12.15、2.14.11、2.15.4；默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致（ADR-CL-062），但自定义 `max_payload` 跨版本 reload 未验证；2.8 更老版本/2.13（Docker Hub 未见标签）及其他未来版本未验证；2.8.4 `cluster-smoke` 配置 duration 兼容性、2.9.25 `cluster-tls-leaf` leafnode loop 已记录为版本边界。
 - **4h 以上 soak**：30m、2h、4h 有界内存流式 soak 均已通过；更长时长未验证。
-- **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary（需要端到端保证时使用 JetStream/幂等键）。
+- **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary，并有确定性代理丢帧回归 `repro/clientstreamtail`（ADR-CL-062）；需要端到端保证时使用 JetStream/幂等键。
