@@ -1,6 +1,6 @@
 # chaoslab 验证矩阵与未验证边界
 
-本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～064），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
+本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～065），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
 
 ## 1. 基础门禁
 
@@ -68,6 +68,8 @@ go test -race ./... -count=1
 | netns/veth WAN 仿真 | WSL2 `bash deploy/wsl/netns-wan.sh`（无需 sudo，`unshare -rnm` + bridge/veth + `tc netem` 20ms±5ms 每宿主） | 3 节点 cluster + 客户端独立 netns，`cluster-smoke` 72 calls PASS、known-boundaries=0、wall 14.8s，平均调用 127.5ms（min 68.2 / max 363.6），节点名 wan-s1/wan-s2/wan-s3；本地仿真非物理跨主机（ADR-CL-060） |
 | route 端口选择性过滤 | WSL2 `bash deploy/wsl/netns-route-port.sh`（`tc prio` + `u32` 仅匹配 TCP 6222 进出，`netem loss 100%`）；Docker `cluster-link-faults`（node-2 sidecar 同规则） | netns：直连 wan-s2:4222 返回 `pong`，经 wan-s1:4222 跨节点请求失败 `no responders available for request`；Docker：跨节点 4 次干净失败、node-2 4222 直连 4/4 成功、恢复后跨节点成功，seed1/seed2/`-race` 均 PASS（ADR-CL-062/063） |
 | 最近 N-2 headers/max_payload 探针 | `pwsh -NoProfile -File deploy/docker/version-matrix.ps1`（`cmd/versionprobe`，默认 3 个版本） | 2.12.15/2.14.11/2.15.4 结果一致：`max_payload=1048576`、`headers=true` 且 header 往返成功、无响应者映射 `nats: no responders available for request`、本地超限拒绝 `nats: maximum payload exceeded` 后连接存活、raw 超限收到 `-ERR 'Maximum Payload Violation'` 后连接关闭；默认 max_payload 下未观察差异（ADR-CL-062/064） |
+| 最近 N-2 cluster-reload/max_payload | `cluster-reload`（`nats-1.conf` 对应容器 SIGHUP 降为 65536 再恢复） | 2.12.15/2.14.11/2.15.4 各跑 seed1/seed2：每次 4 calls、3 checks PASS、strict/lenient PASS、known-boundaries=0；降到 65536 后小调用 ok、96 KiB 返回 `unavailable`/`NATS connection closed`，恢复配置后新连接 96 KiB 成功；`max-payload` 窗口约 1s，三版本行为一致（ADR-CL-065） |
+| 极端 CPU 饥饿 | Docker `cpus=0.001`；以及 `STRICT_CPUS=0.01` + 容器同 cgroup 内 alpine shell busy loop 1/2 个每节点（`--call-timeout 2s`） | 0.001 被 cgroup 拒绝（`cpu.max: invalid argument`，最小 quota 0.01）；1 burner/node：72 calls PASS，wall 42.4s、avg 413.2ms/max 1299.6ms，杀 burner 后恢复 wall 5.3s；2 burners/node：61 ok + 11 `deadline_exceeded`，wall 94.5s，13 strict/lenient findings（无故障窗口下的预期 timeout/micro-check），NATS 保持存活，杀 burner 后恢复 72/72 PASS、wall 5.9s（ADR-CL-065） |
 | 信号 | Linux/WSL `TestNatsProcessSignalsGracefulExit`；chaoslab 对 SIGTERM/SIGINT 处理 | nats-server 接收 SIGTERM/SIGINT 后退出且端口释放；chaoslab `soak` 运行中收到 SIGTERM/SIGINT 后正常收尾并写出完整 artifacts、exit 0、teardown-complete；Windows 无进程信号投递能力，测试跳过（ADR-CL-054） |
 
 ## 5. 已知 finding 状态
@@ -79,8 +81,8 @@ go test -race ./... -count=1
 以下项目未在 `chaoslab` 实际验证，不得写成已验证：
 
 - **跨主机 WAN**：已做 WSL2 netns + veth + `tc netem` 的本地 WAN 仿真（ADR-CL-060），但物理多主机/真实外部 WAN 仍未验证。
-- **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败、6m 内存 OOM kill/重启恢复、进程级 fd 耗尽与 6m/8 pids/32 nofile/0.01 CPU 正常路径；更极端 CPU 饥饿失败语义未验证。
+- **低于 Docker cgroup 下限的 CPU 配额**：已覆盖 0.01 CPU 空闲及同 cgroup 1/2 个 CPU burner 的极端饥饿/恢复语义（ADR-CL-065）；Docker 直接设置 0.001 CPU 被 cgroup 拒绝（最小 quota 0.01 CPU），更深层的宿主机调度饥饿未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
-- **其他 NATS 版本**：当前支持矩阵收敛为最近 N-2：`2.15.4`/`2.14.11`/`2.12.15`（`2.13` Docker Hub 未见标签）；三者在默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致（ADR-CL-062/064），但自定义 `max_payload` 跨版本 reload 未验证；更老版本（2.11 及以前）仅保留历史观察，不在支持矩阵，也不作为修复目标。
+- **其他 NATS 版本**：当前支持矩阵收敛为最近 N-2：`2.15.4`/`2.14.11`/`2.12.15`（`2.13` Docker Hub 未见标签）；三者在默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致，且 `cluster-reload` 自定义 `max_payload` 降级/恢复行为一致（ADR-CL-062/064/065）；更老版本（2.11 及以前）仅保留历史观察，不在支持矩阵，也不作为修复目标。
 - **4h 以上 soak**：30m、2h、4h 有界内存流式 soak 均已通过；更长时长未验证。
 - **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary，并有确定性代理丢帧回归 `repro/clientstreamtail`（ADR-CL-062）；需要端到端保证时使用 JetStream/幂等键。

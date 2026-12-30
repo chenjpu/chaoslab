@@ -44,9 +44,32 @@ no-responders status mapping (`nats: no responders available for request`),
 local oversize rejection (`nats: maximum payload exceeded`) with the
 connection left alive, and raw oversize rejection (`-ERR 'Maximum Payload
 Violation'` followed by connection close) behaved identically. No version
-difference was observed with the default `max_payload`; custom `max_payload`
-reload behavior is covered by `cluster-reload` only on `2.15.4`. Pass
-`-Images` explicitly to probe older or newer tags outside the default matrix.
+difference was observed with the default `max_payload`. Pass `-Images`
+explicitly to probe older or newer tags outside the default matrix.
+
+Custom `max_payload` SIGHUP reload is verified on all three N-2 images with
+`cluster-reload` (same compose file, `--seed 1` and `--seed 2`):
+
+```powershell
+foreach ($image in "nats:2.12.15", "nats:2.14.11", "nats:2.15.4") {
+  $env:NATS_IMAGE = $image
+  docker compose -f deploy/docker/docker-compose.yml up -d
+  Start-Sleep -Seconds 2
+  go run ./cmd/chaos run --scenario cluster-reload --seed 1 `
+    --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 `
+    --cluster-containers chaoslab-nats-1,chaoslab-nats-2,chaoslab-nats-3 `
+    --cluster-configs deploy/docker/nats-1.conf,deploy/docker/nats-2.conf,deploy/docker/nats-3.conf
+  docker compose -f deploy/docker/docker-compose.yml down -v
+  Remove-Item Env:NATS_IMAGE
+}
+```
+
+All six runs (3 versions x seed1/seed2) are 4 calls, 3 `cluster-check`s PASS,
+strict/lenient PASS and known-boundaries=0: baseline 96 KiB succeeds, SIGHUP
+with `max_payload: 65536` logs `max_payload = 65536`, small calls succeed,
+96 KiB is rejected with `unavailable` (`NATS connection closed`), and after
+restoring the config a fresh connection sends 96 KiB successfully. The
+`max-payload` fault window is about 1s on every version.
 
 A resource-constrained override (`docker-compose.resources.yml`) applies
 `mem_limit: 64m`, `cpus: 0.25`, `pids_limit: 64`, and `ulimit nofile 1024` to
@@ -74,6 +97,9 @@ docker compose -f deploy/docker/docker-compose.yml \
 | tight nofile | 64m / 0.25 / 64 / 32 nofile | PASS |
 | nofile exhaustion | 64m / 0.25 / 64 / 8 or 16 nofile | FAIL container init: `too many open files` (runc) |
 | CPU starvation | 64m / 0.01 CPU / 64 / 1024 | PASS, wall 4.9s vs 3.6s baseline |
+| Below CPU floor | 64m / 0.001 CPU / 64 / 1024 | FAIL container init: cgroup `cpu.max` invalid argument (minimum quota 0.01 CPU) |
+| Extreme CPU starvation, 1 burner/node | 0.01 CPU + one in-cgroup shell busy loop per node (alpine image) | 72 calls PASS, wall 42.4s, avg 413.2ms / max 1299.6ms; recovery after killing burners 72 calls PASS, wall 5.3s |
+| Extreme CPU starvation, 2 burners/node | 0.01 CPU + two in-cgroup shell busy loops per node (alpine image) | 61 ok + 11 `deadline_exceeded` (2s timeout), wall 94.5s, strict/lenient 13 findings expected (no fault window); kill burners -> 72 calls PASS, wall 5.9s |
 
 Docker rejects memory below 6MB, but a 6MB-limited node can be OOM-killed by
 holding a stalled raw subscriber while publishing 64KiB messages:
@@ -94,8 +120,33 @@ docker compose -f deploy/docker/docker-compose.yml \
 
 The flood stopped after ~427 published 64KiB messages; `chaoslab-nats-1` was
 `OOMKilled=true exit=137`, and after `docker start` the cluster-smoke check
-passed 72 calls again. More extreme CPU-starvation failure semantics remain
-unverified.
+passed 72 calls again.
+
+Docker/cgroup rejects a CPU quota below 0.01 CPU (`0.001` fails container init
+with `cpu.max: invalid argument`). To push beyond an idle 0.01-CPU container,
+run the alpine image (`nats:2.15.4-alpine`, has `/bin/sh`) and start CPU busy
+loops inside the same container cgroup so they share the 0.01-CPU quota with
+`nats-server`:
+
+```powershell
+$env:NATS_IMAGE = "nats:2.15.4-alpine"
+$env:STRICT_MEM_LIMIT = "64m"; $env:STRICT_CPUS = "0.01"
+$env:STRICT_PIDS_LIMIT = "64"; $env:STRICT_NOFILE = "1024"
+docker compose -f deploy/docker/docker-compose.yml `
+  -f deploy/docker/docker-compose.strict.yml up -d
+# one burner per node (repeat with burn1/burn2 for two burners per node):
+docker exec -d chaoslab-nats-1 sh -c 'echo $$ >/tmp/burn.pid; while :; do :; done'
+# ...same for nats-2/nats-3, then run cluster-smoke --call-timeout 2s...
+docker exec chaoslab-nats-1 sh -c 'kill $(cat /tmp/burn.pid)'
+```
+
+With one burner per node all 72 calls still pass (wall 42.4s vs 5.3s recovery,
+average 413ms, max 1300ms). With two burners per node most calls hit the 2s
+call timeout (`61 ok + 11 deadline_exceeded`, wall 94.5s); strict/lenient
+report the expected `deadline_exceeded`/`micro-check` findings because the run
+has no injected fault window, while NATS stays alive and killing the burners
+restores 72/72 calls in 5.9s. Quotas below 0.01 CPU are not testable through
+the Docker cgroup API.
 
 Process-level fd exhaustion (`docker-compose.process-limits.yml`, used with
 `NATS_IMAGE=nats:2.15.4-alpine` because the default scratch image has no
@@ -271,8 +322,7 @@ Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a generic Docker cluster fault
-backend: physical cross-host WAN, extreme CPU-starvation failure semantics,
-and 4h+ soak.
+backend: physical cross-host WAN and 4h+ soak.
 
 For a Linux netns + veth WAN-shaped cluster without root or Docker, run from
 WSL2: `bash deploy/wsl/netns-wan.sh` (three NATS nodes and the chaoslab client
