@@ -731,7 +731,7 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 
 - `nats:2.12.15`（Docker 实跑，seed1）：`cluster-smoke` 72 calls、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 strict/lenient PASS，known-boundaries=0。
 - `nats:2.9.25`（Docker 实跑，seed1）：`cluster-smoke` 72、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 PASS；`cluster-tls-leaf` FAIL（20 findings）：leaf 节点日志显示连接 3 个同集群 hub remote 时触发 `Loop detected for leafnode account="$G"`，属于 2.9 对同 cluster 多 remote leaf 拓扑的版本行为差异；未修改场景配置去规避，作为版本边界记录。
-- 累计已验证版本：2.9.25、2.10.22、2.11.17-alpine、2.12.15、2.15.4；2.8/2.13/2.14 等其余版本未验证。未修改 connectnats 线协议/API/默认值。
+- 累计已验证版本：2.9.25、2.10.22、2.11.17-alpine、2.12.15、2.15.4；2.8/2.14 等其余版本未验证（NATS 跳号跳过 2.13，没有发布版本）。未修改 connectnats 线协议/API/默认值。
 
 ## ADR-CL-059 Linux/WSL 4 小时有界内存流式 soak
 
@@ -747,7 +747,7 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 
 - **进程级 fd 耗尽**：新增 `deploy/docker/docker-compose.process-limits.yml`（需配合 `NATS_IMAGE=nats:2.15.4-alpine`，因默认 scratch 镜像无 `/bin/sh`）：容器内 `ulimit -n $NATS_PROC_NOFILE; exec nats-server -c ...` 在容器 init 之后降低 NATS 进程 fd 上限。实测：16 时容器可启动，但 NATS 日志 `accept tcp [::]:6222: accept4: too many open files`，`cluster-smoke` 连接超时失败（exit 2）；24 时 72 calls PASS；32 可正常启动。与 compose 容器级 nofile 8/16 init 失败形成区分（ADR-CL-054）。
 - **netns/veth WAN 仿真**：新增 `deploy/wsl/netns-wan.sh`，在非特权 `unshare -rnm` 用户/挂载/网络命名空间中创建 `wan-s1/s2/s3` 三个 NATS 节点和 `wan-c` 客户端命名空间、bridge + veth + `tc netem delay 20ms 5ms loss 0%`（每宿主 egress，约 40ms RTT）；启动三节点 cluster 后在 `wan-c` 运行 `cluster-smoke --seed 1`：72 calls PASS、strict/lenient PASS、known-boundaries=0、wall 14.8s，平均调用 127.5ms（min 68.2ms / max 363.6ms），事件记录节点名 wan-s1/wan-s2/wan-s3；脚本支持 `WAN_DELAY`/`WAN_JITTER`/`WAN_LOSS` 覆盖。这是本地 netns 仿真，不是物理跨主机 WAN。
-- **版本矩阵扩展**：`nats:2.14.11` 五场景（smoke 72 / TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）全部 PASS；`nats:2.8.4` 四场景（TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）PASS，`cluster-smoke` 因 `nats-2.conf` 的 `lame_duck_grace_period: 500ms` duration 后缀在 2.8 解析失败告警（版本/配置边界）。Docker Hub 无 2.13 标签，未验证。
+- **版本矩阵扩展**：`nats:2.14.11` 五场景（smoke 72 / TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）全部 PASS；`nats:2.8.4` 四场景（TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）PASS，`cluster-smoke` 因 `nats-2.conf` 的 `lame_duck_grace_period: 500ms` duration 后缀在 2.8 解析失败告警（版本/配置边界）。NATS 跳号跳过 2.13，没有发布版本。
 - **证据**：`gofmt`、`go test ./...` 通过；Docker/WSL 验证后容器与 netns 清理。
 
 ## ADR-CL-061 6MB 内存限制下的 NATS OOM kill 与恢复
@@ -775,14 +775,14 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **后端实现**：扩展 `internal/target/connectnats/cluster_link_faults.go`，在现有 node-2 sidecar 定向 netem/带宽阶段后增加 route-port-only 阶段：`tc qdisc replace dev <iface> root handle 1: prio bands 3 priomap 0 0 ... 0` 显式把未匹配流量送入 `1:1`，再用两条 `u32` filter（TCP protocol 6，匹配 ip dport/sport 6222）把 route 流量送入 `1:2` 的 `netem loss 100%`。清理统一 `tc qdisc del dev <iface> root`，失败路径也回滚 root qdisc。
 - **断言**：`cluster-link-faults` 新增 `route-port-only-isolation` 与 `route-port-only-recovery` 两项 `cluster-check`。过滤期间 node-1 pinned 客户端调用 node-2 独有 `/gw/GwEcho` 服务，要求 4 个调用全部干净失败（仅允许 `deadline_exceeded`/`unavailable`/`data_loss` 且无 unexpected）；同时新建的 node-2 pinned 直连客户端调用同一服务 4 次全部成功，服务端 `server:link#node2` 的 `/gw/GwEcho` ended delta 必须等于 4，以证明 4222 未受影响。随后删除 qdisc，轮询跨节点调用直到恢复（最多 10s），并将该区间记录为 `route-partition` 故障窗口（target `link-route:<sidecar>`）。
 - **实测**（Windows Docker Engine，nats:2.15.4，`chaoslab-net-1/2/3`）：`cluster-link-faults --seed 1` 31 calls（26 ok + 5 error：4 个隔离期 `deadline_exceeded` + 1 个恢复首轮失败重试），strict/lenient PASS、known-boundaries=0；`route-port-only-isolation` 通过：`cross={successes=0 clean_failures=4 unexpected=0 deadline=4 unavailable=0 data_loss=0}`、`direct_ok=true direct_delta=4 direct_avg_ms=0.7`；`route-port-only-recovery` 通过：`attempts=2 avg_ms=111.3`。同场景基线平均 0.6ms、netem 104.9ms、带宽 1227.6ms。`--seed 2` 31 calls PASS（direct 1.8ms、recovery attempts=2 121.0ms）；`go run -race` seed1 31 calls PASS（direct 1.5ms、recovery attempts=2 215.6ms）。故障窗口 3 个（proxy-delay / proxy-bandwidth / route-partition）；验证后 `docker compose ... down -v` 清理。
-- **门禁**：`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；未修改 connectnats 线协议/API/默认值。Docker sidecar route-port-only 边界由此关闭，仅保留物理跨机 WAN、极端 CPU 饥饿、更老/2.13 版本与 4h 以上 soak 等未验证项。
+- **门禁**：`gofmt`、`go vet ./...`、`go test ./...`、`go test -race ./...` 通过；未修改 connectnats 线协议/API/默认值。Docker sidecar route-port-only 边界由此关闭，仅保留物理跨机 WAN、极端 CPU 饥饿、更老版本与 4h 以上 soak 等未验证项。
 
 ## ADR-CL-064 NATS 支持矩阵收敛为最近 N-2（2.12.15 / 2.14.11 / 2.15.4）
 
 **状态**：已采纳
 
 - 背景：`2.8.4`/`2.9.25`/`2.10.22`/`2.11.17` 已过老，继续维护向下兼容（尤其为 2.8.4 拆分 `lame_duck` 配置）投入产出比低；支持目标收敛为最近 N-2 版本线。
-- 当前支持矩阵：`nats:2.15.4`（N，默认，全集群/故障/TLS/gateway/轮换场景）、`nats:2.14.11`（N-1，五场景 PASS）、`nats:2.12.15`（N-2，五场景 PASS；2.13 无 Docker Hub 标签）。三者此前均已实跑，默认 `headers`/`max_payload` 探针结果一致（ADR-CL-058/060/062）。
+- 当前支持矩阵：`nats:2.15.4`（N，默认，全集群/故障/TLS/gateway/轮换场景）、`nats:2.14.11`（N-1，五场景 PASS）、`nats:2.12.15`（N-2，五场景 PASS；NATS 跳号跳过 2.13，没有发布版本，因此 N-2 为 2.12.15）。三者此前均已实跑，默认 `headers`/`max_payload` 探针结果一致（ADR-CL-058/060/062）。
 - 历史版本：`2.8.4`/`2.9.25`/`2.10.22`/`2.11.17` 仅保留在 ADR-CL-046/051/057/058/060 的历史观察记录，不进入默认探针列表与支持矩阵；2.8.4 `cluster-smoke` duration 解析、2.9.25 `cluster-tls-leaf` leafnode loop 作为历史边界，不再作为修复目标。
 - 变更：`deploy/docker/version-matrix.ps1` 默认 `-Images` 收敛为 `nats:2.12.15`、`nats:2.14.11`、`nats:2.15.4`（仍可用 `-Images` 显式覆盖探测其他 tag）；`deploy/docker/README.md` 与 `docs/verification.md` 同步支持矩阵与历史边界说明。
 - 证据：仅调整默认矩阵与文档，不修改运行时代码与被测库；重新运行 3 版本 `version-matrix.ps1` 通过（3 个 JSON 探针结果与既有结论一致），`go test ./...` 通过。
@@ -800,7 +800,7 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽与 route 端口过滤场景、`cluster-leaf-faults` TLS leafnode 故障场景；30m/2h/4h 流式 `soak`（2h 1 条 known-boundary、4h 无 finding）、最近 N-2 版本矩阵 `2.12.15`/`2.14.11`/`2.15.4` 的冒烟、`headers`/`max_payload` 探针与 `cluster-reload`（更老 2.8–2.11 仅历史记录，不列入支持矩阵，ADR-CL-064）、受限/更严格/进程级 fd/OOM kill 资源矩阵及极端 CPU 饥饿（0.01 CPU + 同 cgroup burner，ADR-CL-065）、netns/veth WAN 仿真、netns 与 Docker sidecar route 端口选择性过滤、`recheck` 离线重评和 Linux SIGTERM/SIGINT 专项已实跑；仍剩物理跨机 WAN、低于 0.01 CPU 的硬配额/宿主机调度饥饿、2.13 无镜像标签、4h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽与 route 端口过滤场景、`cluster-leaf-faults` TLS leafnode 故障场景；30m/2h/4h 流式 `soak`（2h 1 条 known-boundary、4h 无 finding）、最近 N-2 版本矩阵 `2.12.15`/`2.14.11`/`2.15.4` 的冒烟、`headers`/`max_payload` 探针与 `cluster-reload`（更老 2.8–2.11 仅历史记录，不列入支持矩阵，ADR-CL-064）、受限/更严格/进程级 fd/OOM kill 资源矩阵及极端 CPU 饥饿（0.01 CPU + 同 cgroup burner，ADR-CL-065）、netns/veth WAN 仿真、netns 与 Docker sidecar route 端口选择性过滤、`recheck` 离线重评和 Linux SIGTERM/SIGINT 专项已实跑；仍剩物理跨机 WAN、低于 0.01 CPU 的硬配额/宿主机调度饥饿、4h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
