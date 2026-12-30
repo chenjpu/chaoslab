@@ -1,9 +1,6 @@
 param(
+  # Recent N-2 support matrix: current, N-1, and N-2 (2.13 has no Docker Hub tag).
   [string[]]$Images = @(
-    "nats:2.8.4",
-    "nats:2.9.25",
-    "nats:2.10.22",
-    "nats:2.11.17-alpine",
     "nats:2.12.15",
     "nats:2.14.11",
     "nats:2.15.4"
