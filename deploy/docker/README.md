@@ -23,8 +23,8 @@ Active support matrix is the recent N-2 lines (ADR-CL-064):
 - `nats:2.15.4` (default, N): all cluster/TLS/gateway/rotation/fault scenarios.
 - `nats:2.14.11` (N-1): all five core scenarios pass (`cluster-smoke` 72,
   TLS leaf 16, gateway 16, TLS gateway 16, cert-rotation 16).
-- `nats:2.12.15` (N-2, latest tag before 2.14; 2.13 has no Docker Hub tag):
-  all five core scenarios pass (same call counts).
+- `nats:2.12.15` (N-2; NATS skipped release 2.13, so the previous line before
+  2.14 is 2.12): all five core scenarios pass (same call counts).
 
 Older `2.8.4`-`2.11.17` versions were part of earlier compatibility sweeps
 (ADR-CL-046/051/057/058/060) and are not in the active matrix or default probe

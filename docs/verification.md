@@ -59,7 +59,7 @@ go test -race ./... -count=1
 | --- | --- | --- |
 | 当前版本 N | `nats:2.15.4` | 上表全部集群/故障/TLS/gateway/轮换场景 |
 | 最近版本 N-1 | `NATS_IMAGE=nats:2.14.11` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls 全部 PASS（ADR-CL-060） |
-| 最近版本 N-2 | `NATS_IMAGE=nats:2.12.15` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls PASS（ADR-CL-058；2.13 无 Docker Hub 标签） |
+| 最近版本 N-2 | `NATS_IMAGE=nats:2.12.15` | `cluster-smoke` 72、`cluster-tls-leaf` 16、`cluster-gateway` 16、`cluster-tls-gateway` 16、`cluster-cert-rotation` 16 calls PASS（ADR-CL-058；NATS 跳过 2.13 无发布版本，故 N-2 为 2.12.15） |
 | 历史版本（不在支持矩阵） | `nats:2.11.17-alpine`/`2.10.22`/`2.9.25`/`2.8.4` | 早期向下兼容观察见 ADR-CL-046/051/057/058/060；2.9.25 `cluster-tls-leaf` leafnode loop、2.8.4 `cluster-smoke` duration 解析为历史边界，不再作为支持/修复目标（ADR-CL-064） |
 | 受限资源 | `docker-compose.yml` + `docker-compose.resources.yml`（`mem_limit: 64m`、`cpus: 0.25`、`pids_limit: 64`、`nofile 1024/1024`） | `cluster-smoke` 72 calls PASS，`docker inspect` 确认限制生效（ADR-CL-051） |
 | 更严格资源矩阵 | `docker-compose.strict.yml`（`STRICT_MEM_LIMIT`/`STRICT_CPUS`/`STRICT_PIDS_LIMIT`/`STRICT_NOFILE`） | 32m/0.1CPU/32pids/64nofile PASS；6m 内存、8 pids、32 nofile、0.01 CPU 各自 `cluster-smoke` 72 calls PASS；4 pids 启动失败（Go runtime 线程创建失败 exit 2）；8/16 nofile 容器 init 失败 `too many open files`；6m 空闲/smoke 不 OOM（ADR-CL-054） |
@@ -83,6 +83,6 @@ go test -race ./... -count=1
 - **跨主机 WAN**：已做 WSL2 netns + veth + `tc netem` 的本地 WAN 仿真（ADR-CL-060），但物理多主机/真实外部 WAN 仍未验证。
 - **低于 Docker cgroup 下限的 CPU 配额**：已覆盖 0.01 CPU 空闲及同 cgroup 1/2 个 CPU burner 的极端饥饿/恢复语义（ADR-CL-065）；Docker 直接设置 0.001 CPU 被 cgroup 拒绝（最小 quota 0.01 CPU），更深层的宿主机调度饥饿未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
-- **其他 NATS 版本**：当前支持矩阵收敛为最近 N-2：`2.15.4`/`2.14.11`/`2.12.15`（`2.13` Docker Hub 未见标签）；三者在默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致，且 `cluster-reload` 自定义 `max_payload` 降级/恢复行为一致（ADR-CL-062/064/065）；更老版本（2.11 及以前）仅保留历史观察，不在支持矩阵，也不作为修复目标。
+- **其他 NATS 版本**：当前支持矩阵收敛为最近 N-2：`2.15.4`/`2.14.11`/`2.12.15`（NATS 跳号跳过 `2.13`，没有发布版本，因此 N-2 为 `2.12.15`）；三者在默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致，且 `cluster-reload` 自定义 `max_payload` 降级/恢复行为一致（ADR-CL-062/064/065）；更老版本（2.11 及以前）仅保留历史观察，不在支持矩阵，也不作为修复目标。
 - **4h 以上 soak**：30m、2h、4h 有界内存流式 soak 均已通过；更长时长未验证。
 - **client-stream 尾部丢失**：连接丢失下尾部 `msg` 帧丢失而 `close-send` 到达时服务端无可观察序号缺口，会按已收前缀成功应答；已归类为 `connection-loss-client-stream-tail` known-boundary，并有确定性代理丢帧回归 `repro/clientstreamtail`（ADR-CL-062）；需要端到端保证时使用 JetStream/幂等键。
