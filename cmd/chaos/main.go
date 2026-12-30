@@ -54,7 +54,7 @@ Run flags:
   --frame-faults   semicolon-separated frame-level rules (direction/action/frames/procedures/methods/streams/arm_at/delay/chunk/count)
   --cluster-urls   comma-separated external NATS cluster URLs for cluster-smoke/cluster-faults (skips local nats-server/proxy)
   --cluster-containers  comma-separated disposable Docker container names matching --cluster-urls for cluster-faults
-  --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults
+  --cluster-net-containers  comma-separated network-namespace sidecar names matching --cluster-urls for cluster-network-faults/cluster-link-faults
   --cluster-configs  comma-separated host nats.conf paths matching --cluster-urls for cluster-reload/cluster-auth
   --cluster-ca  host CA bundle path for TLS cluster URLs (cluster-tls-leaf, cluster-leaf-faults, cluster-tls-gateway)
   --cluster-cert  host client certificate path for mTLS cluster URLs (cluster-tls-gateway)
@@ -126,7 +126,7 @@ func list() {
 	fmt.Println("  cluster-cert-rotation TLS gateway leaf certificate rotation via SIGHUP and post-rotation calls; requires four tls --cluster-urls, --cluster-ca, --cluster-cert, --cluster-key, and ca.key next to --cluster-ca")
 	fmt.Println("  cluster-gateway two independent NATS clusters connected through gateways; requires at least four --cluster-urls (2 per cluster)")
 	fmt.Println("  cluster-gateway-faults gateway cluster node kill/restart failover; requires four --cluster-urls and matching --cluster-containers")
-	fmt.Println("  cluster-link-faults per-link netem delay/loss/reorder and bandwidth cap via network sidecars; requires --cluster-urls and --cluster-net-containers")
+	fmt.Println("  cluster-link-faults per-link netem delay/loss/reorder, bandwidth cap and route-port-only isolation via network sidecars; requires --cluster-urls and --cluster-net-containers")
 	fmt.Println("  cluster-leaf-faults TLS leafnode node kill/restart failover; requires four tls --cluster-urls, --cluster-ca, and matching --cluster-containers")
 	fmt.Println("  soak    periodic mixed load with rotating client/proxy/service fault cycles and resource-drift samples; default 30s, 4 workers, 5 services")
 	fmt.Println()

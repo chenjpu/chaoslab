@@ -57,7 +57,7 @@ go run ./cmd/chaos recheck --artifacts artifacts/light-seed2
 - `--frame-faults`：分号分隔的帧级规则；每条规则是逗号分隔的 `key=value`，键支持 `direction`（`c2s`/`s2c`/`both`，默认 `both`）、`action`（`delay`/`drop`/`duplicate`/`reorder`/`partial`/`mutate`）、`frames`、`procedures`、`methods`、`streams`（后四项用 `|` 分隔）、`delay`、`chunk`、`count`、`arm_at`（`open`/`ready`/`first-msg`/`close-send`/`end`/`cancel`）；`mutate` 还支持 `set_header`/`append_header`（`Name:Value`，多个用 `|` 分隔）、`remove_header`（`|` 分隔）与 `payload`（替换载荷）。
 - `--cluster-urls`：逗号分隔的外部 NATS 集群 URL，仅 cluster 场景使用；设置后跳过本地 `nats-server` 与 loopback 代理。
 - `--cluster-containers`：与 `--cluster-urls` 顺序对应的一次性 Docker 容器名，仅 `cluster-faults` 使用。
-- `--cluster-net-containers`：与 `--cluster-urls` 顺序对应的网络命名空间 sidecar 名，仅 `cluster-network-faults` 使用。
+- `--cluster-net-containers`：与 `--cluster-urls` 顺序对应的网络命名空间 sidecar 名，仅 `cluster-network-faults`/`cluster-link-faults` 使用。
 - `--cluster-configs`：与 `--cluster-urls` 顺序对应的宿主机 `nats.conf` 路径，仅 `cluster-reload`/`cluster-auth` 使用。
 - `--cluster-ca`：宿主机 CA 证书路径，`cluster-tls-leaf`/`cluster-leaf-faults`/`cluster-tls-gateway` 用于验证 `tls://` 集群 URL。
 - `--cluster-cert` / `--cluster-key`：mTLS 客户端证书与私钥路径，`cluster-tls-gateway`/`cluster-cert-rotation` 使用（必须与 `--cluster-ca` 同时提供）。
@@ -96,7 +96,7 @@ go run ./cmd/chaos recheck --artifacts artifacts/light-seed2
 | `cluster-tls-gateway` | 10s | 1 | 5 | mTLS 双集群 gateway（需 4 个 `tls://` URL 与 `--cluster-ca`/`--cluster-cert`/`--cluster-key`）：无客户端证书与不受信任 CA 连接必须被拒；持证客户端经 TLS gateway 双向调用、`$SRV.PING` 校验 |
 | `cluster-cert-rotation` | 10s | 1 | 5 | TLS 叶证书与 CA 根证书轮换（需 4 个 `tls://` URL、`--cluster-ca`/`--cluster-cert`/`--cluster-key` 与 4 个容器名，且 `ca.key` 位于 CA 同目录）：同 CA 叶证书轮换 + SIGHUP 重载，再生成新 CA/server/client 全套证书轮换并验证旧 CA 被拒、新 CA 双向 gateway 调用与 micro 发现；结束恢复原证书 |
 | `cluster-gateway-faults` | 10s | 1 | 5 | gateway 双集群节点故障（需 4 个 URL 与匹配容器）：B1/B2 分担 `/gw/GwEcho` queue group，kill B1 后由 B2 接管、重启后恢复分担与 micro discovery |
-| `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder 与 tbf 带宽限制，验证跨节点调用延迟与恢复 |
+| `cluster-link-faults` | 10s | 1 | 5 | 定向链路故障（需 `--cluster-urls`/`--cluster-net-containers`）：仅 node-2 网络命名空间施加 netem delay/loss/reorder、tbf 带宽限制与仅 TCP 6222 的 route-port 过滤，验证跨节点调用延迟/失败与 4222 直连成功及恢复 |
 | `cluster-leaf-faults` | 10s | 1 | 5 | TLS leafnode 故障（需 4 个 `tls://` URL、`--cluster-ca`、匹配容器）：kill leaf 后 leaf-only 调用不可用而 hub 正常，重启后恢复 hub→leaf 路由与 micro 发现 |
 | `soak` | 30s | 4 | 5 | 周期混合负载 + 轮换 `proxy-delay`/`client-restart`/`service-shutdown`/`proxy-flap` 故障循环，输出 `soak-samples.json`（goroutine/fd/heap/活动流/活动 handler/账本行/NATS 连接与订阅）与恢复、资源漂移断言 |
 
@@ -187,11 +187,11 @@ go run ./cmd/chaos run --scenario cluster-faults --seed 1 \
 docker compose -f deploy/docker/docker-compose.yml down -v
 ```
 
-`cluster-faults` 只操作一次性本地容器（固定 `container_name` 为 `chaoslab-nats-1/2/3`）：replica 节点 `docker kill`、`docker stop -t 2`、`SIGUSR2` lame-duck（`nats-2.conf` 配置 500ms grace / 30s duration；场景断言日志出现 `Entering lame duck mode`）后 primary 继续服务、重启后 replica 重新加入 queue group；primary 节点 `docker stop -t 2` 后 non-replicated 调用返回 `unavailable`、replicated 调用由 replica 接管，重启后路由与 micro discovery 恢复。每个 down/restart 区间记录为 `nats-kill`/`nats-stop` 故障窗口。`cluster-network-faults` 使用 `chaoslab-net-1/2/3`（`nicolaka/netshoot:v0.13` 共享 NATS 网络命名空间）执行 node-2 网络断开/恢复与全节点 `tc netem delay 80ms 10ms loss 2%`，断言 stale queue 调用干净失败不挂起、replica 零流量、恢复后重分布及 netem 延迟/清理恢复；故障窗口记录为 `route-partition` 与 `proxy-delay`（target `cluster:netem`）。仅 route 端口选择性过滤、定向单链路 netem、reload、ACL/auth、TLS/leaf/gateway、soak 仍未接入，详见 [ADR-CL-031](docs/decisions.md)/[ADR-CL-032](docs/decisions.md)/[ADR-CL-033](docs/decisions.md)。
+`cluster-faults` 只操作一次性本地容器（固定 `container_name` 为 `chaoslab-nats-1/2/3`）：replica 节点 `docker kill`、`docker stop -t 2`、`SIGUSR2` lame-duck（`nats-2.conf` 配置 500ms grace / 30s duration；场景断言日志出现 `Entering lame duck mode`）后 primary 继续服务、重启后 replica 重新加入 queue group；primary 节点 `docker stop -t 2` 后 non-replicated 调用返回 `unavailable`、replicated 调用由 replica 接管，重启后路由与 micro discovery 恢复。每个 down/restart 区间记录为 `nats-kill`/`nats-stop` 故障窗口。`cluster-network-faults` 使用 `chaoslab-net-1/2/3`（`nicolaka/netshoot:v0.13` 共享 NATS 网络命名空间）执行 node-2 网络断开/恢复与全节点 `tc netem delay 80ms 10ms loss 2%`，断言 stale queue 调用干净失败不挂起、replica 零流量、恢复后重分布及 netem 延迟/清理恢复；故障窗口记录为 `route-partition` 与 `proxy-delay`（target `cluster:netem`）。`cluster-link-faults` 在同一批 sidecar 上执行 node-2 定向 netem/带宽限制，以及 `tc prio`（显式 `priomap 0`）+ `u32` 仅匹配 TCP 源/目的端口 6222 的 route-port 过滤：跨节点调用干净失败而 node-2 本机 4222 直连调用成功，移除过滤后跨节点恢复。reload、ACL/auth、TLS/leaf/gateway、soak 仍未接入，详见 [ADR-CL-031](docs/decisions.md)/[ADR-CL-032](docs/decisions.md)/[ADR-CL-033](docs/decisions.md)/[ADR-CL-041](docs/decisions.md)/[ADR-CL-063](docs/decisions.md)。
 
 `cluster-smoke` 是外部集群 target 的只读骨架：不启动本地 `nats-server`、不创建 loopback 代理；client/monitor 连接全部 URL，primary mount 固定连第一个 URL、replica mount 固定连第二个 URL，验证四类 RPC 跨节点往返、replicated service 的 queue-group 在真实 route 上由两节点共同分担、`$SRV.PING/INFO/STATS` 与最终 STATS/metrics 对账。每轮/断言写入 `load/cluster-check`，失败合成 `MicroCheck`。该场景拒绝非空 `--faults`/`--frame-faults`，只用于非破坏性集群验证；共享 context（如 `sys.dev`/`veas.dev`）不作为破坏性目标。容器 stop/start、route 分区、netem、reload、lame-duck、ACL/auth、TLS、leaf/gateway、长时 soak 的集群故障后端尚未接入，详见 [ADR-CL-030](docs/decisions.md)。
 
-尚未纳入当前实现、按计划后续补齐的故障源包括：仅 route 端口选择性过滤、定向单链路 netem/乱序/带宽限制、ACL/auth 变化、TLS/leaf/gateway、跨机慢消费者尾延迟与长时 soak、通用随机负载的重叠故障规划器，以及未来通过独立拓扑适配层接入的线上 NATS 集群（仅非破坏性验证）。
+尚未纳入当前实现、按计划后续补齐的故障源包括：ACL/auth 变化、TLS/leaf/gateway、跨机慢消费者尾延迟与 4h 以上 soak、通用随机负载的重叠故障规划器，以及未来通过独立拓扑适配层接入的线上 NATS 集群（仅非破坏性验证）。
 
 ## Oracle 双判定
 

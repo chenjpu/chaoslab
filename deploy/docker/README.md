@@ -182,6 +182,28 @@ reconnects and verifies queue-group recovery, then applies `tc netem delay
 80ms 10ms loss 2%` on all three namespaces and verifies successful high-latency
 calls plus low-latency recovery after qdisc removal.
 
+`cluster-link-faults` uses the same three sidecars and node-2-only `eth0`
+faults:
+
+```sh
+go run ./cmd/chaos run --scenario cluster-link-faults --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224 \
+  --cluster-net-containers chaoslab-net-1,chaoslab-net-2,chaoslab-net-3
+```
+
+Besides per-link `netem delay 60ms 10ms loss 2% reorder 10%` and
+`tbf rate 128kbit`, it applies a route-port-only filter on node-2 egress:
+`tc qdisc replace ... root handle 1: prio bands 3 priomap 0 ...` plus `u32`
+filters matching TCP source/destination port `6222` to `netem loss 100%`.
+The explicit all-zero priomap keeps unmatched traffic on band `1:1`; the
+default prio map would send priority 0 to the second band and drop client
+traffic too. While filtered, calls from the pinned node-1 client to the
+node-2-only `/gw/GwEcho` service fail cleanly (4 `deadline_exceeded` observed)
+while a separate client pinned directly to node-2 succeeds 4/4 on client port
+`4222` (`direct_delta=4`); removing the qdisc restores cross-node calls.
+The scenario records `route-partition` for this window and asserts both
+`route-port-only-isolation` and `route-port-only-recovery` cluster checks.
+
 `cluster-reload` edits the mounted host config (`--cluster-configs`), sends
 SIGHUP and verifies lowered `max_payload` rejects a 96 KiB request, then
 restores the original config and verifies the request succeeds:
@@ -259,8 +281,8 @@ Also available: `docker-compose.gateway.yml` with `cluster-gateway` /
 `cluster-gateway-faults`, the `netshoot` sidecars in `docker-compose.yml` with
 `cluster-link-faults`, and the TLS leafnode compose file with
 `cluster-leaf-faults`. Still not wired into a generic Docker cluster fault
-backend: route-port-only filtering, physical cross-host WAN, extreme
-CPU-starvation failure semantics, and 4h+ soak.
+backend: physical cross-host WAN, extreme CPU-starvation failure semantics,
+and 4h+ soak.
 
 For a Linux netns + veth WAN-shaped cluster without root or Docker, run from
 WSL2: `bash deploy/wsl/netns-wan.sh` (three NATS nodes and the chaoslab client
