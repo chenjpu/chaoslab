@@ -1,0 +1,20 @@
+# Host-scheduler starvation override: pin the three NATS nodes to CPU 0 and
+# give them cpu_shares 2 (low cgroup cpu.weight). Start the high-weight CPU
+# stress container separately AFTER NATS is ready, pinned to the same CPU:
+#   docker compose -f deploy/docker/docker-compose.yml \
+#     -f deploy/docker/docker-compose.scheduler-starvation.yml up -d
+#   docker run -d --name chaoslab-cpu-stress --cpuset-cpus=0 \
+#     --cpu-shares=262144 --entrypoint sh nats:2.15.4-alpine \
+#     -c 'while :; do :; done'
+# Starting the stress container in the same compose invocation can starve
+# node startup; remove it with `docker rm -f chaoslab-cpu-stress` to recover.
+services:
+  nats-1:
+    cpuset: "0"
+    cpu_shares: 2
+  nats-2:
+    cpuset: "0"
+    cpu_shares: 2
+  nats-3:
+    cpuset: "0"
+    cpu_shares: 2
