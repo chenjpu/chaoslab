@@ -750,9 +750,17 @@ Linux/WSL Ubuntu（Go 1.27.3 linux/amd64，外部 `nats-server` v2.15.4）执行
 - **版本矩阵扩展**：`nats:2.14.11` 五场景（smoke 72 / TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）全部 PASS；`nats:2.8.4` 四场景（TLS leaf 16 / gateway 16 / TLS gateway 16 / cert-rotation 16）PASS，`cluster-smoke` 因 `nats-2.conf` 的 `lame_duck_grace_period: 500ms` duration 后缀在 2.8 解析失败告警（版本/配置边界）。Docker Hub 无 2.13 标签，未验证。
 - **证据**：`gofmt`、`go test ./...` 通过；Docker/WSL 验证后容器与 netns 清理。
 
+## ADR-CL-061 6MB 内存限制下的 NATS OOM kill 与恢复
+
+**状态**：已采纳
+
+- 新增 `deploy/docker/oom_flood.go`（`//go:build ignore` 测试 helper）：建立 raw TCP NATS 订阅者仅发送 `SUB foo 1` 后停止读取，再由第二个连接持续发布 64KiB `PUB`，把消息积压到 nats-1 的 6MB cgroup 内存上限。
+- 实测（`STRICT_MEM_LIMIT=6m` + `docker-compose.strict.yml`）：发布约 427 条后写超时，`docker inspect chaoslab-nats-1` 输出 `OOMKilled=true exit=137`；`docker start chaoslab-nats-1` 后等待就绪，`cluster-smoke --seed 1` 72 calls 重新 PASS（strict/lenient PASS、known-boundaries=0）。验证后 `down -v` 清理。
+- 边界：仅验证 6MB 内存下限的 OOM kill/重启恢复；更极端 CPU 配额失败语义仍只测到 0.01 CPU 正常路径，未验证。
+
 ## 已知限制
 
-- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h/4h 流式 `soak`（2h 1 条 known-boundary、4h 无 finding）、`nats:2.8.4`/`2.9.25`/`2.10.22`/`2.11.17-alpine`/`2.12.15`/`2.14.11` 版本冒烟、受限/更严格/进程级 fd 资源矩阵、netns/veth WAN 仿真和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、物理跨机 WAN、更重负载 OOM/CPU 饥饿失败语义、2.8 之外更老/2.13 等版本、4h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
+- 当前本地故障实现仍基于单 NATS 实例与 13 种故障；定向场景已覆盖 opening/late/credit/slow-consumer/restart/cancel/callback-panic/protocol-adversarial/resource-limits/replica-failover/reconnect-patterns/burst/compound-faults/soak。已提供本地 Docker 3 节点集群（`deploy/docker`）、`cluster-smoke` 只读外部集群场景、`cluster-faults` 节点 kill/优雅 stop/lame-duck/start/failover 场景、`cluster-network-faults` 节点网络分区/netem 场景、`cluster-reload` SIGHUP 配置重载场景、`cluster-auth` ACL/auth 动态重载与错误映射场景、`cluster-tls-leaf` TLS 集群+leafnode 场景、`cluster-gateway` 双集群 gateway 场景及其节点故障、`cluster-tls-gateway` mTLS gateway 场景、`cluster-cert-rotation` 叶证书+CA 根轮换场景、`cluster-link-faults` 定向链路 netem/带宽场景与 `cluster-leaf-faults` TLS leafnode 故障场景；30m/2h/4h 流式 `soak`（2h 1 条 known-boundary、4h 无 finding）、`nats:2.8.4`/`2.9.25`/`2.10.22`/`2.11.17-alpine`/`2.12.15`/`2.14.11` 版本冒烟、受限/更严格/进程级 fd/OOM kill 资源矩阵、netns/veth WAN 仿真和 Linux SIGTERM/SIGINT 专项已实跑；仍剩仅 route 端口选择性过滤、物理跨机 WAN、更极端 CPU 饥饿失败语义、2.8 之外更老/2.13 等版本、4h 以上长时 soak 尚未全部验证（详见 docs/verification.md）。
 - `--faults` 顺序即故障时序顺序，故障之间按负载时长均分时间槽；极短 duration 下窗口可能被压缩到最小值 250ms。通用 `light`/`heavy` 的 `--faults` 规划仍不重叠；重叠/复合窗口通过 `compound-faults` 场景固定 profile 覆盖，且未包含会竞争同一 `nats-server` 重启权的 `nats-kill + max-payload`。
 - Windows 上 nats-stop 回退 Kill，无法在本地验证优雅停止路径；Linux/WSL 可验证。
 - fd 统计仅在 `/proc/self/fd` 可读时可用（Linux/WSL），Windows 上 `fds_known=false`，fd 判定跳过。
