@@ -1,6 +1,6 @@
 # chaoslab 验证矩阵与未验证边界
 
-本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～062），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
+本页汇总 `chaoslab` 已实际运行的验证范围、复现入口与明确未验证边界。详细设计与决策见 [decisions.md](decisions.md)（ADR-CL-001～063），finding 见 [findings/README.md](findings/README.md)。所有证据产物在本地 `artifacts/`（不随仓库分发）。
 
 ## 1. 基础门禁
 
@@ -43,7 +43,7 @@ go test -race ./... -count=1
 | `cluster-smoke` | `docker-compose.yml`，`--cluster-urls nats://127.0.0.1:14222,14223,14224` | 72 calls PASS；跨节点四形状、queue-group 分布、micro PING/INFO/STATS 与 metrics 对账（ADR-CL-030） |
 | `cluster-faults` | 同上 + `--cluster-containers chaoslab-nats-1,2,3` | 122 calls PASS；replica kill/graceful stop/lame-duck、primary graceful stop 接管与恢复（ADR-CL-031/033/035） |
 | `cluster-network-faults` | 同上 + `--cluster-net-containers chaoslab-net-1,2,3` | 40 calls PASS；node-2 网络断开/恢复、`tc netem delay 80ms 10ms loss 2%`（ADR-CL-032） |
-| `cluster-link-faults` | 同上 + sidecars | 18 calls PASS；仅 node-2 定向 `netem delay 60ms 10ms loss 2% reorder 10%`（116.3ms）与 `tbf 128kbit`（1310.7ms），清理恢复（ADR-CL-041） |
+| `cluster-link-faults` | 同上 + sidecars | 31 calls PASS（seed1/seed2/`go run -race`）；node-2 定向 `netem delay 60ms 10ms loss 2% reorder 10%`（seed1 平均 104.9ms）、`tbf 128kbit`（1227.6ms）；仅 TCP 6222 route-port 过滤期间跨节点调用 4 个干净失败（均 `deadline_exceeded`），node-2 本机 4222 直连 4/4 成功（`direct_delta=4`，平均 0.7ms），移除过滤后恢复（attempts=2，平均 111.3ms），`route-port-only-isolation` 与 `route-port-only-recovery` 均通过（ADR-CL-041/063） |
 | `cluster-reload` | 同上 + `--cluster-configs deploy/docker/nats-{1,2,3}.conf` | 4 calls PASS；SIGHUP 降 `max_payload` 拒绝 96KiB，恢复后成功（ADR-CL-034） |
 | `cluster-auth` | 同上 + `--cluster-configs` | 6 项 cluster-check 全通过（seed1/seed2）；limited publish 权限、SIGHUP 重载、密码轮换、错误密码脱敏、`nosub` response-pool 拒绝映射 `permission_denied`、恢复数据面（ADR-CL-035/049） |
 | `cluster-tls-leaf` | `docker-compose.tls-leaf.yml`，4 个 `tls://` URL + `--cluster-ca` | 16 calls PASS；TLS hub+leaf 双向路由、TLS monitor、`$SRV.PING`（ADR-CL-036） |
@@ -69,7 +69,7 @@ go test -race ./... -count=1
 | OOM kill 与恢复 | `STRICT_MEM_LIMIT=6m` + `go run deploy/docker/oom_flood.go`（stalled raw subscriber + 64KiB PUB 洪泛） | 发布约 427 条后 `chaoslab-nats-1` `OOMKilled=true exit=137`；`docker start` 后 `cluster-smoke` 72 calls 重新 PASS（ADR-CL-061） |
 | 进程级 fd 耗尽 | `docker-compose.process-limits.yml` + `NATS_IMAGE=nats:2.15.4-alpine` + `NATS_PROC_NOFILE` | 16：容器启动但 NATS `accept4: too many open files`，`cluster-smoke` 连接超时失败；24：72 calls PASS；32 正常启动（ADR-CL-060） |
 | netns/veth WAN 仿真 | WSL2 `bash deploy/wsl/netns-wan.sh`（无需 sudo，`unshare -rnm` + bridge/veth + `tc netem` 20ms±5ms 每宿主） | 3 节点 cluster + 客户端独立 netns，`cluster-smoke` 72 calls PASS、known-boundaries=0、wall 14.8s，平均调用 127.5ms（min 68.2 / max 363.6），节点名 wan-s1/wan-s2/wan-s3；本地仿真非物理跨主机（ADR-CL-060） |
-| route 端口选择性过滤 | WSL2 `bash deploy/wsl/netns-route-port.sh`（`tc prio` + `u32` 仅匹配 TCP 6222 进出，`netem loss 100%`） | 直连 wan-s2:4222 成功返回 `pong`；经 wan-s1:4222 的跨节点请求因到 wan-s2 的 route 被隔离而失败 `no responders available for request`；未接入通用 Docker cluster fault backend（ADR-CL-062） |
+| route 端口选择性过滤 | WSL2 `bash deploy/wsl/netns-route-port.sh`（`tc prio` + `u32` 仅匹配 TCP 6222 进出，`netem loss 100%`）；Docker `cluster-link-faults`（node-2 sidecar 同规则） | netns：直连 wan-s2:4222 返回 `pong`，经 wan-s1:4222 跨节点请求失败 `no responders available for request`；Docker：跨节点 4 次干净失败、node-2 4222 直连 4/4 成功、恢复后跨节点成功，seed1/seed2/`-race` 均 PASS（ADR-CL-062/063） |
 | 跨版本 headers/max_payload 探针 | `pwsh -NoProfile -File deploy/docker/version-matrix.ps1`（`cmd/versionprobe`，7 个版本） | 2.8.4/2.9.25/2.10.22/2.11.17-alpine/2.12.15/2.14.11/2.15.4 结果一致：`max_payload=1048576`、`headers=true` 且 header 往返成功、无响应者映射 `nats: no responders available for request`、本地超限拒绝 `nats: maximum payload exceeded` 后连接存活、raw 超限收到 `-ERR 'Maximum Payload Violation'` 后连接关闭；默认 max_payload 下未观察差异（ADR-CL-062） |
 | 信号 | Linux/WSL `TestNatsProcessSignalsGracefulExit`；chaoslab 对 SIGTERM/SIGINT 处理 | nats-server 接收 SIGTERM/SIGINT 后退出且端口释放；chaoslab `soak` 运行中收到 SIGTERM/SIGINT 后正常收尾并写出完整 artifacts、exit 0、teardown-complete；Windows 无进程信号投递能力，测试跳过（ADR-CL-054） |
 
@@ -82,7 +82,6 @@ go test -race ./... -count=1
 以下项目未在 `chaoslab` 实际验证，不得写成已验证：
 
 - **跨主机 WAN**：已做 WSL2 netns + veth + `tc netem` 的本地 WAN 仿真（ADR-CL-060），但物理多主机/真实外部 WAN 仍未验证。
-- **仅 route 端口选择性过滤（通用 Docker 后端）**：WSL2 netns 实验已用 `tc prio` + `u32` 只丢弃 6222 且 4222 正常（ADR-CL-062）；尚未将该过滤接入通用 Docker sidecar cluster fault backend，Docker sidecar 版本未验证。
 - **更严格进程资源失败边界**：已覆盖 pids/nofile 启动失败、6m 内存 OOM kill/重启恢复、进程级 fd 耗尽与 6m/8 pids/32 nofile/0.01 CPU 正常路径；更极端 CPU 饥饿失败语义未验证。
 - **SIGTERM/SIGINT 平台专项**：Linux/WSL 已验证 nats-server 与 chaoslab 的 SIGTERM/SIGINT 退出/收尾；Windows 不支持进程信号投递，仍使用 Kill fallback。
 - **其他 NATS 版本**：已验证 2.8.4、2.9.25、2.10.22、2.11.17、2.12.15、2.14.11、2.15.4；默认配置下 `headers`/`max_payload`/no-responders/超限拒绝探针结果一致（ADR-CL-062），但自定义 `max_payload` 跨版本 reload 未验证；2.8 更老版本/2.13（Docker Hub 未见标签）及其他未来版本未验证；2.8.4 `cluster-smoke` 配置 duration 兼容性、2.9.25 `cluster-tls-leaf` leafnode loop 已记录为版本边界。
