@@ -68,8 +68,27 @@ docker compose -f deploy/docker/docker-compose.yml \
 | nofile exhaustion | 64m / 0.25 / 64 / 8 or 16 nofile | FAIL container init: `too many open files` (runc) |
 | CPU starvation | 64m / 0.01 CPU / 64 / 1024 | PASS, wall 4.9s vs 3.6s baseline |
 
-Docker rejects memory below 6MB, so an OOM-kill case was not triggered via
-compose; heavier OOM pressure remains unverified.
+Docker rejects memory below 6MB, but a 6MB-limited node can be OOM-killed by
+holding a stalled raw subscriber while publishing 64KiB messages:
+
+```sh
+$env:STRICT_MEM_LIMIT = "6m"
+docker compose -f deploy/docker/docker-compose.yml \
+  -f deploy/docker/docker-compose.strict.yml up -d
+go run deploy/docker/oom_flood.go
+docker inspect chaoslab-nats-1 --format '{{.State.OOMKilled}} {{.State.ExitCode}}'
+# prints: true 137; then restart and smoke:
+docker start chaoslab-nats-1
+go run ./cmd/chaos run --scenario cluster-smoke --seed 1 \
+  --cluster-urls nats://127.0.0.1:14222,nats://127.0.0.1:14223,nats://127.0.0.1:14224
+docker compose -f deploy/docker/docker-compose.yml \
+  -f deploy/docker/docker-compose.strict.yml down -v
+```
+
+The flood stopped after ~427 published 64KiB messages; `chaoslab-nats-1` was
+`OOMKilled=true exit=137`, and after `docker start` the cluster-smoke check
+passed 72 calls again. More extreme CPU-starvation failure semantics remain
+unverified.
 
 Process-level fd exhaustion (`docker-compose.process-limits.yml`, used with
 `NATS_IMAGE=nats:2.15.4-alpine` because the default scratch image has no
