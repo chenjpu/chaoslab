@@ -1,0 +1,14 @@
+# Override applying a process-level file-descriptor limit inside each NATS
+# container (after container init, before exec nats-server):
+#   NATS_PROC_NOFILE=32 docker compose -f docker-compose.yml \
+#     -f docker-compose.process-limits.yml up -d
+services:
+  nats-1:
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ulimit -n ${NATS_PROC_NOFILE:-1024}; exec nats-server -c /etc/nats/nats.conf"]
+  nats-2:
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ulimit -n ${NATS_PROC_NOFILE:-1024}; exec nats-server -c /etc/nats/nats.conf"]
+  nats-3:
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ulimit -n ${NATS_PROC_NOFILE:-1024}; exec nats-server -c /etc/nats/nats.conf"]
