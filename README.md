@@ -2,6 +2,8 @@
 
 ChaosLab 是 `connectnats-go` 的独立混沌测试工程，公开仓库位于 <https://github.com/chenjpu/chaoslab>。它通过本地 `replace` 指向 `../connectnats-go`，不修改被测仓库的线协议、Go API 和选项默认值，也不默认纳入被测仓库的 `go test ./...`。
 
+当前版本：`v0.1.0`（2026-12-31，首个公开版本）；变更与已知边界见 [CHANGELOG.md](CHANGELOG.md)，完整验证矩阵见 [docs/verification.md](docs/verification.md)。
+
 克隆时把被测仓库放在同级目录 `connectnats-go`：
 
 ```sh
